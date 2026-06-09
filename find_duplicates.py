@@ -3,7 +3,9 @@ import tkinter
 from tkinter import filedialog
 import hashlib
 import shutil
+
 os.system('cls' if os.name == 'nt' else 'clear')
+
 def red(text):
     return f"\033[31m{text}\033[0m"
 
