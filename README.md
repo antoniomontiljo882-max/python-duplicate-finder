@@ -69,6 +69,8 @@ python-duplicate-finder/
 
 ## 📸 Screenshots
 
-![Screenshot](screenshots/Screenshot%202026-06-09%20173855.png)
-![Screenshot](screenshots/Screenshot%202026-06-09%20173929.png)
-![Screenshot](screenshots/Screenshot%202026-06-09%20173951.png)
+![Screenshot](Screenshots/Screenshot%202026-06-09%20173855.png)
+
+![Screenshot](Screenshots/Screenshot%202026-06-09%20173929.png)
+
+![Screenshot](Screenshots/Screenshot%202026-06-09%20173951.png)
