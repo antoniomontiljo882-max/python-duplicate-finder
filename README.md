@@ -1,76 +1,44 @@
-# 🗂️ Python Duplicate File Finder
+# Platzmacher
 
-A Python tool to scan folders and find real duplicate files using file size grouping and SHA-256 hashing.
+Findet doppelte Dateien in einem Ordner samt allen Unterordnern, zeigt, wo sie liegen, und räumt sie sicher auf.
 
-The program can also move all detected duplicates into a separate folder automatically.
+![Platzmacher](Screenshots/platzmacher-v1.png)
 
----
+## Starten
 
-## 🚀 Why I built this
+Doppelklick auf `Platzmacher starten.bat`, oder:
 
-I had very large folders with thousands of images and videos from backups, WhatsApp exports and old data.
-
-Manually cleaning this is not practical, so I built a tool that:
-
-- Scans entire directory trees
-- Groups files by size (fast pre-filter)
-- Verifies duplicates using SHA-256 hashes
-- Moves duplicates into a `__Duplicates__` folder safely
-
----
-
-## 🧠 How it works
-
-1. You select a folder
-2. The program scans all subfolders
-3. Files are grouped by file size
-4. Only groups with the same size are hashed
-5. Files with the same hash are real duplicates
-6. Duplicates are displayed and moved into `__Duplicates__`
-7. If a filename already exists, it is renamed automatically
-
----
-
-## 🖥️ How to use
-
-```bash
-python find_duplicates.py
+```powershell
+py Platzmacher.pyw
 ```
 
-A folder selection dialog opens automatically. Select any folder and the scan starts.
+Benötigt Windows und Python 3.12 oder neuer, sonst nichts.
 
-No external dependencies — runs with Python standard library only.
+## Bedienung
 
----
+1. **Ordner wählen.** Die Suche verändert nichts.
+2. **Links** steht, wie viele Kopien in welchem Ordner liegen. Ein Klick filtert die Liste.
+3. **Rechts** stehen Vorschau und alle Fundorte. Das Programm schlägt vor, welche Datei bleibt. Mit „Diese soll bleiben“ änderst du das, mit „Auch behalten“ bleibt eine Kopie zusätzlich liegen.
+4. **Verschieben** oder **Papierkorb**, für eine Gruppe oder für alle angezeigten Kopien. Vorher siehst du die vollständige Liste und bestätigst sie.
 
-## 📁 Project Structure
-python-duplicate-finder/
-├── find_duplicates.py    # main script
-└── README.md
+Eine verschobene Kopie landet in `duplicates` in dem Ordner, in dem sie lag: `Urlaub\bild.jpg` wird zu `Urlaub\duplicates\bild.jpg`. „Verschieben rückgängig“ legt den letzten Vorgang zurück, auch nach einem Neustart.
 
----
+## Was dich schützt
 
-## 💡 What I Learned
+- Als Duplikat zählt nur gleicher Inhalt (Größe, dann SHA-256). Direkt vor jeder Aktion wird die Kopie noch einmal Byte für Byte mit der Datei verglichen, die bleibt.
+- Von jeder Gruppe bleibt immer mindestens eine Datei.
+- Verschieben und Zurücklegen überschreiben nie etwas.
+- Gelöscht wird nur in den Papierkorb. Auf USB-Sticks und Netzlaufwerken gibt es keinen, dort geht nur Verschieben.
 
-- How to traverse directory trees recursively with `os.walk()`
-- Why pre-filtering by file size before hashing improves performance
-- How SHA-256 hashing works for reliable file comparison
-- How to handle filename collisions when moving duplicates
-- How to structure a script into focused, reusable functions
+## Was ausgelassen wird
 
----
+Ordner namens `duplicates`, Windows- und Programmordner, Ordner von Entwicklungsprojekten wie `.git` und `node_modules`, Systemdateien, leere Dateien, Verknüpfungen und Dateien, die nur in der Cloud liegen. Unter „Hinweise“ steht, was bei der Suche ausgelassen wurde.
 
-## 🔮 If I Continue This Project
+## Aufbau
 
-- Add a dry-run mode (show duplicates without moving)
-- Add a log file for moved files
-- Replace Tkinter dialog with a CLI argument for the folder path
-- Add unit tests for the hashing and grouping logic
+- `platzmacher/core.py`: Suche, Verschieben, Rückgängig
+- `platzmacher/windows.py`: Papierkorb und Vorschaubilder
+- `platzmacher/app.py`: Oberfläche
+- `tests/`: `py -m unittest discover -s tests -t .`
 
-## 📸 Screenshots
-
-![Screenshot](Screenshots/Screenshot%202026-06-09%20173855.png)
-
-![Screenshot](Screenshots/Screenshot%202026-06-09%20173929.png)
-
-![Screenshot](Screenshots/Screenshot%202026-06-09%20173951.png)
+Die erste Version (`find_duplicates.py`) liegt in der Git-Historie, zuletzt in Commit `09d1b3f`.
