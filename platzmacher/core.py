@@ -29,9 +29,12 @@ OTHER = "Andere"
 CATEGORIES = {
     "Bilder": ".jpg .jpeg .jpe .jfif .png .gif .bmp .tif .tiff .webp .heic .heif .avif .ico .svg .psd "
               ".dng .cr2 .cr3 .nef .arw .orf .rw2 .raf",
-    "Videos": ".mp4 .m4v .mov .avi .mkv .wmv .webm .mpg .mpeg .3gp .flv .mts .m2ts .vob",
+    "Videos": ".mp4 .m4v .mov .avi .mkv .wmv .webm .mpg .mpeg .3gp .flv .mts .m2ts .vob .h264",
     "Audio": ".mp3 .wav .flac .m4a .aac .ogg .opus .wma .aiff .amr .mid",
     "Dokumente": ".pdf .doc .docx .odt .rtf .txt .md .xls .xlsx .ods .csv .ppt .pptx .odp .epub",
+    "Daten & Code": ".json .xml .yaml .yml .ini .log .db .sqlite .sql .html .htm .css .js .ts .py .java .c .cpp "
+                    ".cs .php .sh .ipynb",
+    "Programme": ".exe .msi .dll .apk .bat .cmd .ps1 .jar",
     "Archive": ".zip .rar .7z .tar .gz .bz2 .xz .iso",
 }
 _CATEGORY_OF = {ext: name for name, exts in CATEGORIES.items() for ext in exts.split()}
@@ -44,6 +47,15 @@ SKIP_NAMES = {
 
 ATTR_SYSTEM = 0x4
 ATTR_ONLINE_ONLY = 0x1000 | 0x40000 | 0x400000  # OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
+
+
+def extension(path: str) -> str:
+    """Endung in Kleinbuchstaben, leer bei Dateien ohne Endung."""
+    return os.path.splitext(path)[1].lower()
+
+
+def category_of(ext: str) -> str:
+    return _CATEGORY_OF.get(ext, OTHER)
 
 
 class Cancelled(Exception):
@@ -93,8 +105,12 @@ class FileEntry:
         return os.path.basename(self.path)
 
     @property
+    def ext(self) -> str:
+        return extension(self.path)
+
+    @property
     def category(self) -> str:
-        return _CATEGORY_OF.get(os.path.splitext(self.path)[1].lower(), OTHER)
+        return category_of(self.ext)
 
 
 @dataclass(eq=False)
@@ -104,6 +120,7 @@ class Group:
     files: list[FileEntry]
     keep: FileEntry
     also_keep: set[FileEntry] = field(default_factory=set)
+    chosen: bool = False  # True, sobald der Mensch entschieden hat, was bleibt
 
     @property
     def size(self) -> int:
@@ -117,6 +134,7 @@ class Group:
         if entry not in self.files:
             raise ValueError("Datei gehört nicht zu dieser Gruppe")
         self.keep = entry
+        self.chosen = True
         self.also_keep.discard(entry)
 
     def toggle_also_keep(self, entry: FileEntry) -> None:
@@ -137,6 +155,18 @@ class ScanResult:
     groups: list[Group] = field(default_factory=list)
     file_count: int = 0
     notes: list[str] = field(default_factory=list)
+    types: dict[str, list[int]] = field(default_factory=dict)  # Endung -> [Anzahl, Bytes], alle Dateien
+
+    def count_file(self, path: str, size: int, sign: int = 1) -> None:
+        self.file_count += sign
+        entry = self.types.setdefault(extension(path), [0, 0])
+        entry[0] += sign
+        entry[1] += sign * size
+
+    def level(self, folder: str) -> int:
+        """0 = der gewählte Ordner selbst, 1 = direkt darunter und so weiter."""
+        rel = os.path.relpath(folder, self.root)
+        return 0 if rel == "." else rel.count(os.sep) + 1
 
 
 _COPY_NAME = re.compile(
@@ -144,12 +174,29 @@ _COPY_NAME = re.compile(
 )
 
 
+def _keep_rank(f: FileEntry):
+    stem = os.path.splitext(f.name)[0]
+    return bool(_COPY_NAME.search(stem)), f.mtime_ns, len(f.path), f.path.lower()
+
+
 def suggest_keep(files: list[FileEntry]) -> FileEntry:
     """Bevorzugt Namen ohne „Kopie“/„(1)“, dann die älteste Datei, dann den kürzesten Pfad."""
-    def rank(f: FileEntry):
-        stem = os.path.splitext(f.name)[0]
-        return bool(_COPY_NAME.search(stem)), f.mtime_ns, len(f.path), f.path.lower()
-    return min(files, key=rank)
+    return min(files, key=_keep_rank)
+
+
+def keep_reason(group: Group) -> str:
+    """Warum gerade diese Datei bleibt. Nennt die Regel, die den Ausschlag gegeben hat."""
+    if group.chosen:
+        return "von dir ausgewählt"
+    others = [_keep_rank(f) for f in group.files if f is not group.keep]
+    if not others:
+        return "einziges Exemplar"
+    mine, best = _keep_rank(group.keep), min(others)
+    if mine[0] != best[0]:
+        return "Name ohne „Kopie“ oder „(1)“"
+    if mine[1] != best[1]:
+        return "älteste Datei"
+    return "gleich alt, kürzerer Pfad" if mine[2] != best[2] else "gleich alt, erste nach Namen"
 
 
 class Meter:
@@ -247,8 +294,9 @@ def scan(root: str, progress=None, cancelled=None, protected=None) -> ScanResult
                 continue
             if not stat.S_ISREG(info.st_mode):
                 continue
-            result.file_count += 1
             attributes = getattr(info, "st_file_attributes", 0)
+            # Nur in der Cloud liegende Dateien belegen hier keinen Platz.
+            result.count_file(path, 0 if attributes & ATTR_ONLINE_ONLY else info.st_size)
             if attributes & ATTR_ONLINE_ONLY:
                 online += 1
             elif attributes & ATTR_SYSTEM:

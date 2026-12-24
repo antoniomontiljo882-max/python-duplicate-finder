@@ -104,6 +104,7 @@ def apply(root: tk.Tk, px: float) -> None:
               foreground=[("disabled", _mix(DIM, PANEL, .45))], bordercolor=[("disabled", LINE), ("focus", STRONG)])
 
     button("TButton", RAISED, TEXT, LINE)
+    button("Tab.TButton", SELECTED, "#ffffff", SELECTED, "bold")
     button("Move.TButton", MOVE_BG, "#ffffff", _mix(MOVE_BG, "#ffffff", .15), "bold")
     button("Trash.TButton", TRASH_BG, "#ffffff", _mix(TRASH_BG, "#ffffff", .15), "bold")
 

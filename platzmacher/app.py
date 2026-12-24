@@ -14,6 +14,7 @@ from .core import DUPLICATES_DIR, FileEntry, Group, ScanResult
 
 ALL_TYPES = "Alle Dateien"
 MAX_DETAILS = 50
+OVERVIEW, COPIES = "overview", "copies"
 EVERYTHING = "*"  # Zeile „Alle Kopien“; kann kein Pfad sein
 MOVE, TRASH = "move", "trash"
 
@@ -55,6 +56,27 @@ def shorten_path(text: str, chars: int) -> str:
     return "…" + (tail[cut:] if 0 <= cut < len(tail) - 12 else tail)
 
 
+def number(n: int) -> str:
+    return f"{n:,}".replace(",", ".")
+
+
+def share_bar(share: float, width: int = 12) -> str:
+    filled = min(width, max(1 if share > 0 else 0, round(share * width)))
+    percent = "<1" if 0 < share < .01 else f"{share * 100:.0f}"
+    return "█" * filled + "░" * (width - filled) + f" {percent:>3} %"
+
+
+def level_text(level: int) -> str:
+    return "ganz oben" if level == 0 else f"{level}. Ebene"
+
+
+def level_difference(copy: int, keep: int) -> str:
+    n = abs(copy - keep)
+    if not n:
+        return "auf gleicher Ebene wie die Datei, die bleibt"
+    return f"{count(n, 'Ebene', 'Ebenen')} {'tiefer' if copy > keep else 'höher'} als die Datei, die bleibt"
+
+
 def copies_text(n: int) -> str:
     return count(n, "Kopie", "Kopien")
 
@@ -68,7 +90,8 @@ class App(tk.Tk):
         self.shown: dict[str, Group] = {}
         self.locations: dict[str, FileEntry] = {}
         self.folder_filter: str | None = None
-        self.category: str | None = None
+        self.kind: tuple[str, str | None] | None = None  # (Dateiart, Endung oder None für alle)
+        self.page = OVERVIEW
         self.busy = False
         self.can_undo = core.last_undoable() is not None
         self.cancel = threading.Event()
@@ -156,11 +179,68 @@ class App(tk.Tk):
         self.headline.pack(anchor="w")
         self.subline = ttk.Label(head, style="Dim.TLabel")
         self.subline.pack(anchor="w")
+        tabs = ttk.Frame(self.main, padding=(pad, 0, pad, pad))
+        tabs.pack(fill="x")
+        self.tabs = {}
+        for page in (OVERVIEW, COPIES):
+            self.tabs[page] = ttk.Button(tabs, command=lambda p=page: self.show_page(p))
+            self.tabs[page].pack(side="left", padx=(0, pad // 2))
+        self.status = ttk.Label(tabs, style="Dim.TLabel")
+        self.status.pack(side="left", padx=pad)
 
-        bottom = ttk.Frame(self.main, padding=pad)
+        self.pages = {OVERVIEW: ttk.Frame(self.main), COPIES: ttk.Frame(self.main)}
+        self._build_overview(self.pages[OVERVIEW], pad)
+        self._build_copies(self.pages[COPIES], pad)
+        self.show_page(self.page)
+
+    def _build_overview(self, page, pad: int) -> None:
+        cards = ttk.Frame(page, padding=(pad, 0))
+        cards.pack(fill="x")
+        self.cards = {}
+        for i, (name, title, color, background) in enumerate((
+                ("all", "DAS IST DRIN", theme.ACCENT, theme.RAISED),
+                ("copy", "✖ KANN WEG", theme.COPY, theme.COPY_BG),
+                ("keep", "✔ BLEIBT", theme.KEEP, theme.KEEP_BG))):
+            cards.columnconfigure(i, weight=1, uniform="card")
+            card = tk.Frame(cards, bg=background, padx=pad, pady=pad)
+            card.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else pad // 2, 0))
+            tk.Label(card, text=title, bg=background, fg=color, font=(theme.MONO, 13, "bold")).pack(anchor="w")
+            big = tk.Label(card, bg=background, fg=theme.STRONG, font=(theme.MONO, 17, "bold"))
+            big.pack(anchor="w")
+            small = tk.Label(card, bg=background, fg=theme.TEXT, font=(theme.MONO, 11), justify="left",
+                             anchor="nw", height=3)
+            small.pack(anchor="w", fill="x")
+            small.bind("<Configure>", lambda e: e.widget.configure(wraplength=e.width - 4))
+            self.cards[name] = (big, small)
+
+        self.view_button = ttk.Button(page, style="Move.TButton", command=self.view_kind)
+        self.view_button.pack(side="bottom", anchor="e", padx=pad, pady=pad)
+        table = ttk.Frame(page, padding=(pad, pad, pad, 0))
+        table.pack(fill="both", expand=True)
+        ttk.Label(table, text="Pfeil zeigt die genauen Endungen, „ansehen“ öffnet die Kopien dieser Art.",
+                  style="Dim.TLabel").pack(anchor="w")
+        self.type_tree = self._tree(
+            table, ("files", "size", "share", "copies", "view"),
+            {"#0": ("Dateiart", 260), "files": ("Dateien", 110), "size": ("Größe", 110),
+             "share": ("Anteil am Speicher", 210), "copies": ("Davon Kopien", 230), "view": ("", 130)},
+            fixed=("files", "size", "share", "copies", "view"))
+        self.type_tree.tag_configure("total", background=theme.RAISED, foreground=theme.STRONG,
+                                     font=(theme.MONO, 12, "bold"))
+        self.type_tree.tag_configure("kind", foreground=theme.STRONG, font=(theme.MONO, 11, "bold"))
+        self.type_tree.tag_configure("ext", foreground=theme.DIM)
+        self.type_tree.bind("<<TreeviewSelect>>", lambda e: self.update_buttons())
+        self.type_tree.bind("<ButtonRelease-1>", self._on_type_click)
+
+    def show_page(self, page: str) -> None:
+        self.page = page
+        for name, frame in self.pages.items():
+            frame.pack_forget()
+            self.tabs[name].configure(style="Tab.TButton" if name == page else "TButton")
+        self.pages[page].pack(fill="both", expand=True)
+
+    def _build_copies(self, page, pad: int) -> None:
+        bottom = ttk.Frame(page, padding=pad)
         bottom.pack(side="bottom", fill="x")
-        self.status = ttk.Label(bottom, style="Dim.TLabel")
-        self.status.pack(side="left")
         self.bulk_trash = ttk.Button(bottom, style="Trash.TButton",
                                      command=lambda: self.act(TRASH, self.visible_copies()))
         self.bulk_trash.pack(side="right")
@@ -168,7 +248,7 @@ class App(tk.Tk):
                                     command=lambda: self.act(MOVE, self.visible_copies()))
         self.bulk_move.pack(side="right", padx=pad // 2)
 
-        panes = ttk.PanedWindow(self.main, orient="horizontal")
+        panes = ttk.PanedWindow(page, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=pad)
 
         left = ttk.Frame(panes)
@@ -188,15 +268,16 @@ class App(tk.Tk):
         bar = ttk.Frame(middle)
         bar.pack(fill="x")
         ttk.Label(bar, text="GLEICHE DATEIEN", style="Title.TLabel").pack(side="left")
-        self.type_filter = ttk.Combobox(bar, values=(ALL_TYPES,), state="readonly", width=20, font=(theme.MONO, 11))
+        self.type_filter = ttk.Combobox(bar, values=(ALL_TYPES,), state="readonly", width=24, font=(theme.MONO, 11))
         self.type_filter.current(0)
         self.type_filter.pack(side="right")
         self.type_filter.bind("<<ComboboxSelected>>", self.on_type)
         self.scope_label = ttk.Label(middle, style="Dim.TLabel")
         self.scope_label.pack(anchor="w")
         self.group_tree = self._tree(
-            middle, ("where", "size"),
-            {"#0": ("Datei", 250), "where": ("Liegt in", 220), "size": ("Größe", 90)}, fixed=("size",))
+            middle, ("where", "level", "size"),
+            {"#0": ("Datei", 235), "where": ("Liegt in", 170), "level": ("Ebene", 95), "size": ("Größe", 80)},
+            fixed=("level", "size"))
         self.group_tree.bind("<<TreeviewSelect>>", lambda e: self.show_group())
         self.group_tree.bind("<Configure>", self._on_resize)
         self.group_tree.bind("<ButtonRelease-1>", self._on_resize, add="+")
@@ -208,7 +289,7 @@ class App(tk.Tk):
         self.group_title.pack(anchor="w")
         self.group_where = ttk.Label(right, style="Dim.TLabel")
         self.group_where.pack(anchor="w")
-        box = ttk.Frame(right, height=int(230 * self.px))
+        box = ttk.Frame(right, height=int(170 * self.px))
         box.pack(fill="x", pady=pad // 2)
         box.pack_propagate(False)
         self.preview = ttk.Label(box, anchor="center", style="Preview.TLabel")
@@ -242,7 +323,7 @@ class App(tk.Tk):
             shared = dict(background=background, lmargin1=pad, lmargin2=pad, rmargin=pad,
                           lmargincolor=background, rmargincolor=background)
             self.details.tag_configure(tag, foreground=color, font=(theme.MONO, 13, "bold"), spacing1=pad // 2, **shared)
-            self.details.tag_configure(tag + "_path", foreground=theme.STRONG, spacing3=pad // 2, **shared)
+            self.details.tag_configure(tag + "_path", foreground=theme.STRONG, spacing3=pad // 6, **shared)
         self.details.tag_configure("gap", font=(theme.MONO, 4))
         panes.add(right, weight=3)
 
@@ -420,7 +501,8 @@ class App(tk.Tk):
 
     def _scanned(self, result: ScanResult) -> None:
         self.result = result
-        self.folder_filter = self.category = None
+        self.folder_filter = self.kind = None
+        self.show_page(OVERVIEW)
         self._show_view()
         self.refresh()
 
@@ -433,11 +515,14 @@ class App(tk.Tk):
     def groups(self) -> list[Group]:
         if not self.result:
             return []
-        return [g for g in self.result.groups if self.category in (None, g.keep.category)]
+        return [g for g in self.result.groups if any(self._is_kind(f, self.kind) for f in g.files)]
+
+    @staticmethod
+    def _is_kind(entry: FileEntry, kind) -> bool:
+        return kind is None or (entry.category == kind[0] and kind[1] in (None, entry.ext))
 
     def on_type(self, _event=None) -> None:
-        index = self.type_filter.current()
-        self.category = self.type_names[index]
+        self.kind = self.type_choices[self.type_filter.current()]
         self.type_filter.selection_clear()
         self.refresh()
 
@@ -446,51 +531,120 @@ class App(tk.Tk):
 
     def in_filter(self, entry: FileEntry) -> bool:
         """Ein Ordner meint nur Dateien direkt darin, genau wie die Zahl in seiner Zeile."""
-        return self.folder_filter is None or entry.folder == self.folder_filter
+        return self._is_kind(entry, self.kind) and self.folder_filter in (None, entry.folder)
 
     def visible_copies(self) -> list[tuple[Group, FileEntry]]:
         return [(g, f) for g in self.shown.values() for f in g.copies if self.in_filter(f)]
 
+    def _copies_by_kind(self) -> dict:
+        """(Anzahl, Bytes) der Kopien je Dateiart, je Endung und unter None insgesamt."""
+        totals: dict = {None: (0, 0)}
+        for g in self.result.groups:
+            for f in g.copies:
+                for key in (None, (f.category, None), (f.category, f.ext)):
+                    n, size = totals.get(key, (0, 0))
+                    totals[key] = n + 1, size + f.size
+        return totals
+
     def _fill_types(self) -> None:
-        numbers: dict[str, int] = {}
-        for g in self.result.groups if self.result else ():
-            numbers[g.keep.category] = numbers.get(g.keep.category, 0) + len(g.copies)
-        if self.category not in numbers:
-            self.category = None
-        names = [n for n in (*core.CATEGORIES, core.OTHER) if n in numbers]
-        self.type_names = [None, *names]
-        self.type_filter.configure(values=[f"{ALL_TYPES} ({sum(numbers.values())})",
-                                           *(f"{n} ({numbers[n]})" for n in names)])
-        self.type_filter.current(self.type_names.index(self.category))
+        """Auswahlfeld über der Liste, mit denselben Zahlen wie im Überblick."""
+        copies = self._copies_by_kind()
+        present = {kind for g in self.result.groups for f in g.files for kind in ((f.category, None), (f.category, f.ext))}
+        if self.kind not in present:
+            self.kind = None
+        self.type_choices = [None, *((n, None) for n in (*core.CATEGORIES, core.OTHER) if (n, None) in present)]
+        if self.kind not in self.type_choices:
+            self.type_choices.append(self.kind)
+        self.type_filter.configure(values=[f"{self.kind_name(k)} ({number(copies.get(k, (0, 0))[0])})" for k in self.type_choices])
+        self.type_filter.current(self.type_choices.index(self.kind))
+
+    @staticmethod
+    def kind_name(kind) -> str:
+        if kind is None:
+            return ALL_TYPES
+        return kind[0] if kind[1] is None else kind[1] or "ohne Endung"
+
+    def _fill_overview(self) -> None:
+        result, copies = self.result, self._copies_by_kind()
+        total_size = sum(size for _, size in result.types.values())
+        n, size = copies[None]
+        kept = {f for g in result.groups for f in g.files} - {f for g in result.groups for f in g.copies}
+        for name, big, small in (
+                ("all", f"{count(result.file_count, 'Datei', 'Dateien')} · {human_size(total_size)}",
+                 f"in {count(len(result.folders), 'Unterordner', 'Unterordnern')}"),
+                ("copy", f"{copies_text(n)} · {human_size(size)}",
+                 "Inhalt ist genau gleich wie bei einer Datei, die bleibt." if n else "Keine überflüssigen Kopien."),
+                ("keep", f"{count(result.file_count - n, 'Datei', 'Dateien')} · {human_size(total_size - size)}",
+                 f"{number(len(kept))} davon sind das Exemplar, das von einer Gruppe bleibt. "
+                 "Zu den anderen kenne ich keine Kopie, ob du sie brauchst, weißt nur du.")):
+            self.cards[name][0].configure(text=big)
+            self.cards[name][1].configure(text=small)
+
+        tree = self.type_tree
+        opened = {i for i in tree.get_children() if tree.item(i, "open")}
+        selected = tree.selection()
+        tree.delete(*tree.get_children())
+        self.type_rows = {}
+        kinds: dict[str, list] = {}
+        for ext, (files, used) in result.types.items():
+            if files:
+                kinds.setdefault(core.category_of(ext), []).append((ext, files, used))
+
+        def add(parent: str, iid: str, kind, label: str, files: int, used: int, tag: str) -> None:
+            c, c_size = copies.get(kind, (0, 0))
+            tree.insert(parent, "end", iid=iid, text=label, tags=(tag,), open=iid in opened, values=(
+                number(files), human_size(used), share_bar(used / total_size if total_size else 0),
+                f"{number(c)} · {human_size(c_size)}" if c else "–", "ansehen →" if c else ""))
+            self.type_rows[iid] = kind, c
+
+        add("", "*", None, "ALLES", result.file_count, total_size, "total")
+        for name, rows in sorted(kinds.items(), key=lambda k: -sum(row[2] for row in k[1])):
+            add("", name, (name, None), name, sum(row[1] for row in rows), sum(row[2] for row in rows), "kind")
+            for ext, files, used in sorted(rows, key=lambda row: (-row[2], row[0])):
+                add(name, f"{name}/{ext}", (name, ext), ext or "ohne Endung", files, used, "ext")
+        tree.selection_set(selected if selected and tree.exists(selected[0]) else "*")
+
+    def _on_type_click(self, event) -> None:
+        tree = self.type_tree
+        if tree.identify_region(event.x, event.y) == "cell" and tree.identify_column(event.x) == "#5":
+            self.view_kind()
+
+    def view_kind(self) -> None:
+        """Öffnet die Kopien der gewählten Dateiart."""
+        selected = self.type_tree.selection()
+        kind, copies = self.type_rows[selected[0]] if selected else (None, 0)
+        if copies and not self.busy:
+            self.kind, self.folder_filter = kind, None
+            self.show_page(COPIES)
+            self.refresh()
 
     def refresh(self) -> None:
-        self._fill_types()
         if not self.result:
             self._show_view()
             self.update_buttons()
             return
+        self._fill_types()
         self._fill_header()
+        self._fill_overview()
         self._fill_folders()
         self._fill_groups()
 
     def _fill_header(self) -> None:
+        """Gilt immer für den ganzen Ordner, egal welcher Filter gerade aktiv ist."""
         result = self.result
         self.path_label.configure(text=result.root)
-        groups = self.groups()
-        copies = [f for g in groups for f in g.copies]
+        copies = [f for g in result.groups for f in g.copies]
+        self.tabs[OVERVIEW].configure(text="ÜBERBLICK")
+        self.tabs[COPIES].configure(text=f"KOPIEN ({number(len(copies))})")
         if copies:
             text = "überflüssige Kopie" if len(copies) == 1 else "überflüssige Kopien"
             folders = len({f.folder for f in copies})
-            self.headline.configure(text=f"{len(copies)} {text} in {count(folders, 'Ordner', 'Ordnern')}")
-        elif groups:
+            self.headline.configure(text=f"{number(len(copies))} {text} in {count(folders, 'Ordner', 'Ordnern')}")
+        elif result.groups:
             self.headline.configure(text="Alle gefundenen Kopien sollen bleiben")
         else:
             self.headline.configure(text="Keine Duplikate gefunden")
-        self.subline.configure(
-            text=f"{count(len(groups), 'Gruppe', 'Gruppen')} · "
-                 f"{human_size(sum(f.size for f in copies))} können frei werden · "
-                 f"{count(result.file_count, 'Datei', 'Dateien')} in "
-                 f"{count(len(result.folders), 'Unterordner', 'Unterordnern')} durchsucht")
+        self.subline.configure(text=f"{human_size(sum(f.size for f in copies))} können frei werden")
 
     def _fill_folders(self) -> None:
         """Jede Zeile zählt nur Kopien direkt im Ordner, so ergeben alle Zeilen zusammen die Gesamtzahl."""
@@ -506,6 +660,8 @@ class App(tk.Tk):
             removable = set(g.copies)
             keeps |= {f.folder for f in g.files if f not in removable}
             for f in removable:
+                if not self._is_kind(f, self.kind):
+                    continue
                 folder = f.folder
                 copies[folder] = copies.get(folder, 0) + 1
                 while folder != root:
@@ -523,7 +679,7 @@ class App(tk.Tk):
                         open=bool(below.get(folder)) or folder == root if first_time else folder in opened)
 
         total = sum(copies.values())
-        tree.insert("", "end", iid=EVERYTHING, text=" ALLE KOPIEN", values=(total,), tags=("total",))
+        tree.insert("", "end", iid=EVERYTHING, text=" " + ("ALLE KOPIEN" if self.kind is None else self.kind_name(self.kind).upper()), values=(total,), tags=("total",))
         add("", root, f"Hauptordner ({os.path.basename(root) or root})")
         pending = [root]
         while pending:
@@ -569,7 +725,7 @@ class App(tk.Tk):
             if not any(self.in_filter(f) for f in g.files):
                 continue
             parent = tree.insert("", "end", text=g.keep.name, open=True, tags=("group",),
-                                 values=(f"{len(g.files)}-mal vorhanden", human_size(g.size)))
+                                 values=(f"{len(g.files)}-mal vorhanden", "", human_size(g.size)))
             self.shown[parent] = g
             if g is group_before or chosen is None:
                 chosen = parent
@@ -580,6 +736,7 @@ class App(tk.Tk):
                 copies += copy and here
                 keeps += here and not copy
                 item = tree.insert(parent, "end", tags=("copy" if copy else "keep",),
+                                   values=("", level_text(self.result.level(f.folder))),
                                    text=f"{'✖ KOPIE ' if copy else '✔ BLEIBT'} {f.name}")
                 self.locations[item] = f
                 if f is file_before:
@@ -639,12 +796,25 @@ class App(tk.Tk):
             for f in files[:MAX_DETAILS]:
                 tag = "copy" if f in removable else "keep"
                 self.details.insert("end", "✖ KOPIE, kann weg\n" if tag == "copy" else "✔ BLEIBT\n", tag)
-                self.details.insert("end", f"{self.where(f.folder)}\n{f.name}\n", tag + "_path")
+                self.details.insert("end", self._explain(g, f) + "\n", tag + "_path")
                 self.details.insert("end", "\n", "gap")
             if len(files) > MAX_DETAILS:
                 self.details.insert("end", f"und {len(files) - MAX_DETAILS} weitere, siehe Liste")
         self.details.configure(state="disabled")
         self.update_buttons()
+
+    def _explain(self, g: Group, f: FileEntry) -> str:
+        """Fundort, Ebene und Grund für eine Datei der Gruppe."""
+        level = self.result.level(f.folder)
+        place = " › ".join(["Hauptordner"] + ([] if level == 0 else self.where(f.folder).split(os.sep)))
+        if f is g.keep:
+            why = f"Warum: {core.keep_reason(g)}"
+            where = "Liegt ganz oben" if level == 0 else f"Liegt auf der {level}. Ebene"
+        else:
+            why = "Warum: von dir behalten" if f in g.also_keep else "Warum: Inhalt genau gleich"
+            where = "Liegt im selben Ordner wie die Datei, die bleibt" if f.folder == g.keep.folder else (
+                "Liegt " + level_difference(level, self.result.level(g.keep.folder)))
+        return f"{f.name}\n{place}\n{where}\n{why}"
 
     def update_buttons(self) -> None:
         def enable(button, on):
@@ -653,11 +823,17 @@ class App(tk.Tk):
         group, chosen = self.current_group(), self.current_file()
         visible = self.visible_copies() if self.result else []
         what = f"{copies_text(len(visible))} aus „{self.folder_name()}“" if self.folder_filter else (
-            f"Alle {copies_text(len(visible))}")
+            f"Alle {copies_text(len(visible))}" if self.kind is None else
+            f"{self.kind_name(self.kind)}: {copies_text(len(visible))}")
         size = human_size(sum(f.size for _, f in visible))
         self.bulk_move.configure(text=f"{what} verschieben")
         self.bulk_trash.configure(text=f"{what} in den Papierkorb ({size})")
         enable(self.bulk_move, visible)
+        row = self.type_tree.selection()
+        kind, n = self.type_rows[row[0]] if row and self.result else (None, 0)
+        self.view_button.configure(text=f"{copies_text(n)} ansehen →" if kind is None else
+                                   f"{self.kind_name(kind)}: {copies_text(n)} ansehen →")
+        enable(self.view_button, n)
         enable(self.bulk_trash, visible)
         n = len(group.copies) if group else 0
         self.group_move.configure(text=f"{copies_text(n)} nach „{DUPLICATES_DIR}“")
@@ -692,7 +868,7 @@ class App(tk.Tk):
             if token != self.preview_token:
                 continue  # inzwischen ist etwas anderes ausgewählt
             try:
-                data = windows.thumbnail_ppm(path, int(220 * self.px))
+                data = windows.thumbnail_ppm(path, int(165 * self.px))
             except Exception:
                 data = None
             self.inbox.put(("preview", (token, data)))
@@ -874,6 +1050,7 @@ class App(tk.Tk):
     def _acted(self, kind: str, finished, problems, warning) -> None:
         for group, entry in finished:
             group.remove(entry)
+            self.result.count_file(entry.path, entry.size, -1)
         self.result.groups = [g for g in self.result.groups if len(g.files) > 1]
         self.refresh()
         verb = "verschoben" if kind == MOVE else "in den Papierkorb gelegt"

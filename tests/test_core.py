@@ -74,13 +74,43 @@ class ScanTests(Base):
         self.assertEqual(self.scan().groups, [])
 
     def test_every_file_type_is_compared(self):
-        names = ["film.mp4", "lied.mp3", "brief.docx", "archiv.zip", "notiz.xyz", "ohne_endung", ".versteckt"]
+        names = ["film.mp4", "lied.mp3", "brief.docx", "archiv.zip", "notiz.xyz", "ohne_endung", ".versteckt",
+                 "daten.json"]
         for i, name in enumerate(names):
             self.write("a/" + name, b"%d" % i * 100, mtime=1000)
             self.write("b/" + name, b"%d" % i * 100, mtime=2000)
         groups = self.scan().groups
         self.assertEqual({g.keep.name: g.keep.category for g in groups}, dict(zip(
-            names, ["Videos", "Audio", "Dokumente", "Archive", "Andere", "Andere", "Andere"])))
+            names, ["Videos", "Audio", "Dokumente", "Archive", "Andere", "Andere", "Andere", "Daten & Code"])))
+
+    def test_overview_counts_every_file_once(self):
+        self.write("a.MP4", b"x" * 100)
+        self.write("tief/b.mp4", b"y" * 50)
+        self.write("leer.json", b"")
+        self.write("ohne", b"z")
+        result = self.scan()
+        self.assertEqual(result.types, {".mp4": [2, 150], ".json": [1, 0], "": [1, 1]})
+        self.assertEqual(sum(n for n, _ in result.types.values()), result.file_count)
+
+    def test_levels_below_chosen_folder(self):
+        result = core.ScanResult(self.root)
+        self.assertEqual([result.level(os.path.join(self.root, *p)) for p in ((), ("a",), ("a", "b", "c", "d"))],
+                         [0, 1, 4])
+
+    def test_reason_names_the_deciding_rule(self):
+        self.write("1/bild.jpg", b"eins", mtime=9000)
+        self.write("1/bild (1).jpg", b"eins", mtime=1000)
+        self.write("2/alt.jpg", b"zwei zwei", mtime=1000)
+        self.write("2/neu.jpg", b"zwei zwei", mtime=2000)
+        self.write("3/x.jpg", b"drei drei drei", mtime=1000)
+        self.write("3/tiefer/x.jpg", b"drei drei drei", mtime=1000)
+        groups = {g.keep.name: g for g in self.scan().groups}
+        self.assertEqual({n: core.keep_reason(g) for n, g in groups.items()}, {
+            "bild.jpg": "Name ohne „Kopie“ oder „(1)“", "alt.jpg": "älteste Datei",
+            "x.jpg": "gleich alt, kürzerer Pfad"})
+        g = groups["alt.jpg"]
+        g.set_keep(g.copies[0])
+        self.assertEqual(core.keep_reason(g), "von dir ausgewählt")
 
     def test_progress_rises_to_100_percent(self):
         for i in range(30):
