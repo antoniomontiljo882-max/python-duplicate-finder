@@ -73,6 +73,49 @@ class ScanTests(Base):
         _winapi.CreateJunction(outside, os.path.join(self.root, "verweis"))
         self.assertEqual(self.scan().groups, [])
 
+    def test_every_file_type_is_compared(self):
+        names = ["film.mp4", "lied.mp3", "brief.docx", "archiv.zip", "notiz.xyz", "ohne_endung", ".versteckt"]
+        for i, name in enumerate(names):
+            self.write("a/" + name, b"%d" % i * 100, mtime=1000)
+            self.write("b/" + name, b"%d" % i * 100, mtime=2000)
+        groups = self.scan().groups
+        self.assertEqual({g.keep.name: g.keep.category for g in groups}, dict(zip(
+            names, ["Videos", "Audio", "Dokumente", "Archive", "Andere", "Andere", "Andere"])))
+
+    def test_progress_rises_to_100_percent(self):
+        for i in range(30):
+            self.write(f"{i}.bin", bytes([i // 2]) * (200_000 + i // 6))
+        self.write("allein.bin", b"x" * 200_000)
+        seen = []
+        core.scan(self.root, lambda text, fraction, eta: seen.append(fraction), protected=())
+        self.assertIsNone(seen[0])  # beim Zählen ist die Gesamtmenge noch unbekannt
+        known = [f for f in seen if f is not None]
+        self.assertEqual(known, sorted(known))
+        self.assertEqual(known[-1], 1)
+        self.assertGreater(len(set(known)), 20)
+
+    def test_remaining_time_follows_measured_speed(self):
+        now, seen = [0.0], []
+        meter = core.Meter(lambda *args: seen.append(args), 100, clock=lambda: now[0])
+        now[0] = 0.5
+        meter.advance_to(10, "")
+        now[0] = 5
+        meter.advance_to(25, "")
+        self.assertEqual(seen, [("", 0.1, None), ("", 0.25, 15.0)])
+
+    def test_cancel_during_check_changes_nothing(self):
+        self.write("a.jpg", mtime=1000)
+        self.write("b.jpg", mtime=2000)
+        before = self.snapshot()
+        g = self.scan().groups[0]
+
+        def tick(n):
+            raise core.Cancelled
+
+        with self.assertRaises(core.Cancelled):
+            core.MoveBatch().move(g.copies[0], g.keep, tick)
+        self.assertEqual(self.snapshot(), before)
+
     def test_scan_changes_nothing(self):
         self.write("x/a.jpg")
         self.write("y/a.jpg")

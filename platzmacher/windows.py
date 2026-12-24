@@ -95,8 +95,8 @@ class Recycler:
         self._proven: set[str] = set()
         self._blocked: set[str] = set()
 
-    def recycle(self, copy: FileEntry, keep: FileEntry) -> None:
-        verify_copy(copy, keep)
+    def recycle(self, copy: FileEntry, keep: FileEntry, tick=None) -> None:
+        verify_copy(copy, keep, tick)
         volume = check_recyclable(copy.path, copy.size)
         if volume in self._blocked:
             raise UnsafeAction("Gestoppt, weil der Papierkorb nicht wie erwartet reagiert")
@@ -205,6 +205,27 @@ def _bitmap_to_ppm(bitmap) -> bytes | None:
             channel = bytes(min(255, c + 255 - a) for c, a in zip(channel, alpha))
         rgb[target::3] = channel
     return b"P6 %d %d 255\n" % (width, height) + bytes(rgb)
+
+
+class _SHFILEINFOW(ctypes.Structure):
+    _fields_ = [("hIcon", wintypes.HANDLE), ("iIcon", ctypes.c_int), ("dwAttributes", wintypes.DWORD),
+                ("szDisplayName", wintypes.WCHAR * 260), ("szTypeName", wintypes.WCHAR * 80)]
+
+
+def type_name(path: str) -> str:
+    """Dateityp wie im Explorer, zum Beispiel „MP4-Datei“. Liest nur die Endung."""
+    info = _SHFILEINFOW()
+    shell32.SHGetFileInfoW(os.path.basename(path), 0x80, ctypes.byref(info), ctypes.sizeof(info), 0x400 | 0x10)
+    return info.szTypeName or "Datei"
+
+
+def set_title_bar(hwnd: int, dark: bool) -> None:
+    on = ctypes.c_int(dark)
+    try:
+        ctypes.WinDLL("dwmapi").DwmSetWindowAttribute(
+            wintypes.HWND(hwnd), 20, ctypes.byref(on), ctypes.sizeof(on))
+    except OSError:
+        pass
 
 
 def show_in_explorer(path: str) -> None:

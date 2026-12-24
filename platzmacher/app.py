@@ -1,4 +1,4 @@
-"""Oberfläche: Ordner links, Gruppen in der Mitte, Fundorte und Vorschau rechts."""
+"""Oberfläche: Ordner links, Gruppen mit ihren Dateien in der Mitte, Vorschau und Fundorte rechts."""
 
 from __future__ import annotations
 
@@ -7,12 +7,14 @@ import queue
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, font, messagebox, ttk
+from tkinter import filedialog, font, ttk
 
-from . import core, windows
+from . import core, theme, windows
 from .core import DUPLICATES_DIR, FileEntry, Group, ScanResult
 
-GREEN, AMBER, GREY = "#1a7f37", "#b35900", "#6b6b6b"
+ALL_TYPES = "Alle Dateien"
+MAX_DETAILS = 50
+EVERYTHING = "*"  # Zeile „Alle Kopien“; kann kein Pfad sein
 MOVE, TRASH = "move", "trash"
 
 
@@ -30,6 +32,29 @@ def count(n: int, one: str, many: str) -> str:
     return f"{n:,} {one if n == 1 else many}".replace(",", ".")
 
 
+def eta_text(seconds: float | None) -> str:
+    if seconds is None:
+        return "Restzeit wird berechnet …"
+    if seconds < 2:
+        return "gleich fertig"
+    if seconds < 60:
+        step = 1 if seconds < 10 else 5
+        return f"noch etwa {round(seconds / step) * step} Sekunden"
+    minutes = round(seconds / 60)
+    if minutes < 60:
+        return f"noch etwa {count(minutes, 'Minute', 'Minuten')}"
+    return f"noch etwa {minutes // 60} Std. {minutes % 60} Min."
+
+
+def shorten_path(text: str, chars: int) -> str:
+    """Kürzt vorne, denn der letzte Ordner sagt am meisten."""
+    if len(text) <= chars:
+        return text
+    tail = text[-max(1, chars - 2):]
+    cut = tail.find("\\")
+    return "…" + (tail[cut:] if 0 <= cut < len(tail) - 12 else tail)
+
+
 def copies_text(n: int) -> str:
     return count(n, "Kopie", "Kopien")
 
@@ -43,6 +68,7 @@ class App(tk.Tk):
         self.shown: dict[str, Group] = {}
         self.locations: dict[str, FileEntry] = {}
         self.folder_filter: str | None = None
+        self.category: str | None = None
         self.busy = False
         self.can_undo = core.last_undoable() is not None
         self.cancel = threading.Event()
@@ -50,130 +76,245 @@ class App(tk.Tk):
         self.preview_token = 0
         self.preview_jobs: queue.Queue = queue.Queue()
         self.preview_image = None
-        self._status_at = 0.0
+        self._reported_at = 0.0
+        self._resize_job = None
 
-        base = font.nametofont("TkDefaultFont")
-        self.big = base.copy()
-        self.big.configure(size=base.cget("size") + 6, weight="bold")
-        self.bold = base.copy()
-        self.bold.configure(weight="bold")
         self.px = self.winfo_fpixels("1i") / 96
-        style = ttk.Style(self)
-        style.configure("Treeview", rowheight=int(base.metrics("linespace") * 1.6))
-        self._build()
-        width = min(int(1240 * self.px), self.winfo_screenwidth() - 60)
-        height = min(int(760 * self.px), self.winfo_screenheight() - 120)
+        self.settings = core.load_settings()
+        theme.use(str(self.settings.get("design", theme.DEFAULT)))
+        self.char = font.Font(font=(theme.MONO, 11)).measure("0")
+        self._dress()
+        width = min(int(1500 * self.px), self.winfo_screenwidth() - 60)
+        height = min(int(880 * self.px), self.winfo_screenheight() - 120)
         self.geometry(f"{width}x{height}+30+30")
-        self.minsize(int(900 * self.px), int(560 * self.px))
+        self.minsize(int(1000 * self.px), int(640 * self.px))
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.update_idletasks()
+        windows.set_title_bar(int(self.wm_frame(), 16), theme.is_dark())
         threading.Thread(target=self._preview_worker, daemon=True).start()
         self.after(50, self._poll)
         self.refresh()
 
     # --- Aufbau ---------------------------------------------------------------------
 
+    def _dress(self) -> None:
+        """Baut alle Bedienelemente in den Farben des aktuellen Designs."""
+        theme.apply(self, self.px)
+        self.icons = {name: theme.folder_icon(self, self.px, dot) for name, dot in
+                      (("copy", theme.COPY), ("keep", theme.KEEP), ("none", None))}
+        self._build()
+
+    def set_design(self, name: str) -> None:
+        """Wechselt das Design sofort. Ergebnis, Filter und Auswahl bleiben erhalten."""
+        if self.busy:
+            return
+        self.settings["design"] = theme.use(name)
+        try:
+            core.save_settings(self.settings)
+        except OSError:
+            pass  # gilt dann nur bis zum Beenden
+        group, entry = self.current_group(), self.current_file()
+        if self._resize_job:
+            self.after_cancel(self._resize_job)
+            self._resize_job = None
+        self.main.destroy()
+        self.cover.destroy()
+        self._dress()
+        windows.set_title_bar(int(self.wm_frame(), 16), theme.is_dark())
+        if self.result:
+            self.path_label.configure(text=self.result.root)
+        self._show_view()
+        self.refresh()
+        wanted = next((i for i, f in self.locations.items() if f is entry), None) or next(
+            (i for i, g in self.shown.items() if g is group), None)
+        if wanted:
+            self.group_tree.selection_set(wanted)
+            self.group_tree.see(wanted)
+
     def _build(self) -> None:
-        pad = int(10 * self.px)
-        top = ttk.Frame(self, padding=pad)
+        pad = int(12 * self.px)
+        self._build_cover(pad)
+        self.main = ttk.Frame(self)
+
+        top = ttk.Frame(self.main, padding=pad)
         top.pack(fill="x")
         self.choose_button = ttk.Button(top, text="Ordner wählen …", command=self.choose_folder)
         self.choose_button.pack(side="left")
         self.rescan_button = ttk.Button(top, text="Neu suchen", command=self.rescan)
         self.rescan_button.pack(side="left", padx=pad // 2)
-        self.path_label = ttk.Label(top, foreground=GREY)
+        self.path_label = ttk.Label(top, style="Dim.TLabel")
         self.path_label.pack(side="left", padx=pad // 2)
         self.undo_button = ttk.Button(top, text="Verschieben rückgängig", command=self.undo)
         self.undo_button.pack(side="right")
+        ttk.Button(top, text="Einstellungen", command=self.show_settings).pack(side="right", padx=(pad // 2, 0))
         self.notes_button = ttk.Button(top, text="Hinweise", command=self.show_notes)
         self.notes_button.pack(side="right", padx=pad // 2)
 
-        head = ttk.Frame(self, padding=(pad, 0, pad, pad))
+        head = ttk.Frame(self.main, padding=(pad, 0, pad, pad))
         head.pack(fill="x")
-        self.headline = ttk.Label(head, font=self.big)
+        self.headline = ttk.Label(head, style="Head.TLabel")
         self.headline.pack(anchor="w")
-        self.subline = ttk.Label(head, foreground=GREY)
+        self.subline = ttk.Label(head, style="Dim.TLabel")
         self.subline.pack(anchor="w")
 
-        bottom = ttk.Frame(self, padding=pad)
+        bottom = ttk.Frame(self.main, padding=pad)
         bottom.pack(side="bottom", fill="x")
-        self.status = ttk.Label(bottom, foreground=GREY)
+        self.status = ttk.Label(bottom, style="Dim.TLabel")
         self.status.pack(side="left")
-        self.bulk_trash = ttk.Button(bottom, command=lambda: self.act(TRASH, self.visible_copies()))
+        self.bulk_trash = ttk.Button(bottom, style="Trash.TButton",
+                                     command=lambda: self.act(TRASH, self.visible_copies()))
         self.bulk_trash.pack(side="right")
-        self.bulk_move = ttk.Button(bottom, command=lambda: self.act(MOVE, self.visible_copies()))
+        self.bulk_move = ttk.Button(bottom, style="Move.TButton",
+                                    command=lambda: self.act(MOVE, self.visible_copies()))
         self.bulk_move.pack(side="right", padx=pad // 2)
-        self.cancel_button = ttk.Button(bottom, text="Abbrechen", command=self.cancel.set)
 
-        panes = ttk.PanedWindow(self, orient="horizontal")
+        panes = ttk.PanedWindow(self.main, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=pad)
 
         left = ttk.Frame(panes)
-        ttk.Label(left, text="Wo liegen sie?", font=self.bold).pack(anchor="w")
-        ttk.Label(left, text="Klick auf einen Ordner filtert die Liste", foreground=GREY).pack(anchor="w")
-        self.folder_tree = self._tree(left, ("copies",), {"#0": ("Ordner", 190), "copies": ("Kopien", 80)},
-                                      show="tree headings")
+        ttk.Label(left, text="ORDNER", style="Title.TLabel").pack(anchor="w")
+        legend = ttk.Frame(left)
+        legend.pack(anchor="w")
+        ttk.Label(legend, text="● hier liegen Kopien", foreground=theme.COPY).pack(side="left")
+        ttk.Label(legend, text="  ● hier bleibt alles", foreground=theme.KEEP).pack(side="left")
+        self.sum_label = ttk.Label(left, font=(theme.MONO, 11, "bold"), foreground=theme.COPY)
+        self.sum_label.pack(side="bottom", anchor="w")
+        self.folder_tree = self._tree(
+            left, ("copies",), {"#0": ("Ordner", 250), "copies": ("Kopien", 120)}, fixed=("copies",))
         self.folder_tree.bind("<<TreeviewSelect>>", self.on_folder)
-        panes.add(left, weight=2)
+        panes.add(left, weight=3)
 
         middle = ttk.Frame(panes)
         bar = ttk.Frame(middle)
         bar.pack(fill="x")
-        ttk.Label(bar, text="Was ist doppelt?", font=self.bold).pack(side="left")
-        self.type_filter = ttk.Combobox(bar, values=("Alle Dateien", "Nur Bilder"), state="readonly", width=13)
+        ttk.Label(bar, text="GLEICHE DATEIEN", style="Title.TLabel").pack(side="left")
+        self.type_filter = ttk.Combobox(bar, values=(ALL_TYPES,), state="readonly", width=20, font=(theme.MONO, 11))
         self.type_filter.current(0)
         self.type_filter.pack(side="right")
-        self.type_filter.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        self.type_filter.bind("<<ComboboxSelected>>", self.on_type)
+        self.scope_label = ttk.Label(middle, style="Dim.TLabel")
+        self.scope_label.pack(anchor="w")
         self.group_tree = self._tree(
-            middle, ("name", "where", "size"),
-            {"name": ("Datei", 150), "where": ("Liegt in", 230), "size": ("Größe", 70)})
+            middle, ("where", "size"),
+            {"#0": ("Datei", 250), "where": ("Liegt in", 220), "size": ("Größe", 90)}, fixed=("size",))
         self.group_tree.bind("<<TreeviewSelect>>", lambda e: self.show_group())
-        panes.add(middle, weight=4)
+        self.group_tree.bind("<Configure>", self._on_resize)
+        self.group_tree.bind("<ButtonRelease-1>", self._on_resize, add="+")
+        panes.add(middle, weight=6)
 
-        right = ttk.Frame(panes)
-        self.group_title = ttk.Label(right, font=self.bold)
+        right = ttk.Frame(panes, width=int(400 * self.px))
+        right.pack_propagate(False)
+        self.group_title = ttk.Label(right, style="Title.TLabel")
         self.group_title.pack(anchor="w")
-        self.group_where = ttk.Label(right, foreground=GREY, wraplength=int(400 * self.px))
+        self.group_where = ttk.Label(right, style="Dim.TLabel")
         self.group_where.pack(anchor="w")
         box = ttk.Frame(right, height=int(230 * self.px))
         box.pack(fill="x", pady=pad // 2)
         box.pack_propagate(False)
-        self.preview = ttk.Label(box, anchor="center", foreground=GREY)
+        self.preview = ttk.Label(box, anchor="center", style="Preview.TLabel")
         self.preview.pack(fill="both", expand=True)
         # Knöpfe zuerst von unten packen, damit sie bei kleinem Fenster sichtbar bleiben.
-        actions = ttk.Frame(right)
-        actions.pack(side="bottom", fill="x")
-        self.group_move = ttk.Button(actions, text=f"In „{DUPLICATES_DIR}“ verschieben",
-                                     command=lambda: self.act(MOVE, self.group_copies()))
-        self.group_move.pack(side="left")
-        self.group_trash = ttk.Button(actions, text="In den Papierkorb",
+        self.group_trash = ttk.Button(right, style="Trash.TButton",
                                       command=lambda: self.act(TRASH, self.group_copies()))
-        self.group_trash.pack(side="left", padx=pad // 2)
-        self.target_label = ttk.Label(right, foreground=GREY, wraplength=int(400 * self.px))
-        self.target_label.pack(side="bottom", anchor="w", pady=pad // 2)
+        self.group_trash.pack(side="bottom", fill="x")
+        self.group_move = ttk.Button(right, style="Move.TButton",
+                                     command=lambda: self.act(MOVE, self.group_copies()))
+        self.group_move.pack(side="bottom", fill="x", pady=pad // 2)
+        self.explorer_button = ttk.Button(right, text="Im Explorer zeigen", command=self.show_in_explorer)
+        self.explorer_button.pack(side="bottom", fill="x")
         choices = ttk.Frame(right)
-        choices.pack(side="bottom", fill="x", pady=(pad // 2, 0))
+        choices.pack(side="bottom", fill="x", pady=pad // 2)
         self.keep_button = ttk.Button(choices, text="Diese soll bleiben", command=self.set_keep)
-        self.keep_button.pack(side="left")
+        self.keep_button.pack(side="left", fill="x", expand=True)
         self.also_button = ttk.Button(choices, text="Auch behalten", command=self.toggle_also)
-        self.also_button.pack(side="left", padx=pad // 2)
-        self.explorer_button = ttk.Button(choices, text="Im Explorer zeigen", command=self.show_in_explorer)
-        self.explorer_button.pack(side="left")
-        self.file_tree = self._tree(right, ("state", "where"),
-                                    {"state": ("Status", 90), "where": ("Fundort", 310)})
-        self.file_tree.bind("<<TreeviewSelect>>", lambda e: self.update_buttons())
-        panes.add(right, weight=4)
-        for tree in (self.folder_tree, self.file_tree):
-            tree.tag_configure("copy", foreground=AMBER)
-            tree.tag_configure("keep", foreground=GREEN)
-            tree.tag_configure("none", foreground=GREY)
+        self.also_button.pack(side="left", fill="x", expand=True, padx=(pad // 2, 0))
+        self.choice_hint = ttk.Label(right, style="Dim.TLabel")
+        self.choice_hint.pack(side="bottom", anchor="w")
+        frame = ttk.Frame(right)
+        frame.pack(fill="both", expand=True)
+        self.details = tk.Text(frame, wrap="char", bg=theme.PANEL, fg=theme.TEXT, relief="flat", height=4, width=10,
+                               font=(theme.MONO, 11), highlightthickness=0, cursor="arrow", state="disabled")
+        scroll = ttk.Scrollbar(frame, command=self.details.yview)
+        self.details.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.details.pack(side="left", fill="both", expand=True)
+        for tag, color, background in (("keep", theme.KEEP, theme.KEEP_BG), ("copy", theme.COPY, theme.COPY_BG)):
+            shared = dict(background=background, lmargin1=pad, lmargin2=pad, rmargin=pad,
+                          lmargincolor=background, rmargincolor=background)
+            self.details.tag_configure(tag, foreground=color, font=(theme.MONO, 13, "bold"), spacing1=pad // 2, **shared)
+            self.details.tag_configure(tag + "_path", foreground=theme.STRONG, spacing3=pad // 2, **shared)
+        self.details.tag_configure("gap", font=(theme.MONO, 4))
+        panes.add(right, weight=3)
 
-    def _tree(self, parent, columns, headings, show="headings"):
+        for tree in (self.folder_tree, self.group_tree):
+            tree.tag_configure("none", foreground=theme.DIM)
+        self.folder_tree.tag_configure("total", background=theme.COPY_BG, foreground=theme.STRONG,
+                                       font=(theme.MONO, 12, "bold"))
+        self.folder_tree.tag_configure("copy", foreground=theme.COPY, font=(theme.MONO, 11, "bold"))
+        self.folder_tree.tag_configure("keep", foreground=theme.KEEP)
+        self.group_tree.tag_configure("group", background=theme.RAISED, foreground=theme.STRONG,
+                                      font=(theme.MONO, 11, "bold"))
+        self.group_tree.tag_configure("copy", background=theme.COPY_BG, foreground=theme.COPY,
+                                      font=(theme.MONO, 11, "bold"))
+        self.group_tree.tag_configure("keep", background=theme.KEEP_BG, foreground=theme.KEEP,
+                                      font=(theme.MONO, 11, "bold"))
+
+    def _build_cover(self, pad: int) -> None:
+        """Start- und Fortschrittsansicht vor dem Matrix-Hintergrund."""
+        self.cover = ttk.Frame(self)
+        theme.Rain(self.cover, self.px).place(relwidth=1, relheight=1)
+        card = tk.Frame(self.cover, bg=theme.BG, highlightthickness=2, highlightbackground=theme.ACCENT)
+        card.place(relx=.5, rely=.5, anchor="center", width=int(680 * self.px), height=int(330 * self.px))
+        inner = ttk.Frame(card, padding=pad * 2)
+        inner.pack(fill="both", expand=True)
+        self.cover_title = ttk.Label(inner, style="Head.TLabel")
+        self.cover_title.pack(pady=(pad, pad // 2))
+        self.cover_text = ttk.Label(inner, style="Dim.TLabel", justify="center", wraplength=int(600 * self.px))
+        self.cover_text.pack()
+
+        self.start_box = ttk.Frame(inner)
+        ttk.Button(self.start_box, text="Ordner wählen …", style="Move.TButton",
+                   command=self.choose_folder).pack(pady=pad)
+        ttk.Button(self.start_box, text="Einstellungen", command=self.show_settings).pack(pady=(0, pad // 2))
+        self.start_undo = ttk.Button(self.start_box, text="Letztes Verschieben rückgängig", command=self.undo)
+
+        self.progress_box = ttk.Frame(inner)
+        self.percent = ttk.Label(self.progress_box, font=(theme.MONO, 34, "bold"), foreground=theme.ACCENT)
+        self.percent.pack()
+        self.progress = ttk.Progressbar(self.progress_box, maximum=1)
+        self.progress.pack(fill="x", pady=pad // 2)
+        self.eta = ttk.Label(self.progress_box, font=(theme.MONO, 13, "bold"))
+        self.eta.pack()
+        self.cancel_button = ttk.Button(self.progress_box, text="Abbrechen", command=self.cancel.set)
+        self.cancel_button.pack(pady=(pad, 0))
+
+    def _show_view(self) -> None:
+        """Fortschritt während der Arbeit, sonst Ergebnis oder Startansicht."""
+        if self.busy or not self.result:
+            self.main.pack_forget()
+            self.cover.pack(fill="both", expand=True)
+            self.start_box.pack_forget()
+            self.progress_box.pack_forget()
+            (self.progress_box if self.busy else self.start_box).pack(fill="x")
+            if not self.busy:
+                self.cover_title.configure(text="PLATZMACHER")
+                self.cover_text.configure(text="Findet gleiche Dateien aller Art. Die Suche verändert nichts, "
+                                               "aufgeräumt wird erst, wenn du es bestätigst.")
+                if self.can_undo:
+                    self.start_undo.pack()
+                else:
+                    self.start_undo.pack_forget()
+        else:
+            self.cover.pack_forget()
+            self.main.pack(fill="both", expand=True)
+
+    def _tree(self, parent, columns, headings, fixed=()):
         frame = ttk.Frame(parent)
         frame.pack(fill="both", expand=True, pady=int(4 * self.px))
-        tree = ttk.Treeview(frame, columns=columns, show=show, selectmode="browse", height=4)
+        tree = ttk.Treeview(frame, columns=columns, selectmode="browse", height=4)
         for column, (text, width) in headings.items():
             tree.heading(column, text=text, anchor="w")
-            tree.column(column, width=int(width * self.px), minwidth=int(60 * self.px))
+            tree.column(column, width=int(width * self.px), minwidth=int(60 * self.px), stretch=column not in fixed)
         scroll = ttk.Scrollbar(frame, command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
@@ -182,18 +323,20 @@ class App(tk.Tk):
 
     # --- Hintergrundarbeit ----------------------------------------------------------
 
-    def run(self, work, done) -> None:
+    def run(self, title: str, work, done) -> None:
         """Führt work() im Hintergrund aus und danach done(ergebnis) in der Oberfläche."""
         self.busy = True
         self.cancel.clear()
-        self.cancel_button.pack(side="left", padx=int(10 * self.px))
+        self.cover_title.configure(text=title)
+        self._show_progress("Einen Moment …", None, None)
+        self._show_view()
         self.update_buttons()
 
         def target():
             try:
                 message = (done, work())
             except core.Cancelled:
-                message = (lambda _: self.set_status("Abgebrochen"), None)
+                message = (lambda _: self.set_status("Abgebrochen, nichts wurde verändert"), None)
             except ValueError as exc:
                 message = (self._show_error, str(exc))
             except Exception as exc:  # nie still scheitern
@@ -202,29 +345,46 @@ class App(tk.Tk):
 
         threading.Thread(target=target).start()
 
-    def report(self, text: str) -> None:
-        """Statuszeile aus einem Hintergrund-Thread, höchstens zehnmal pro Sekunde."""
+    def report(self, text: str, fraction: float | None, eta: float | None) -> None:
+        """Fortschritt aus einem Hintergrund-Thread, höchstens zehnmal pro Sekunde."""
         now = time.monotonic()
-        if now - self._status_at > 0.1:
-            self._status_at = now
-            self.inbox.put(("status", text))
+        if now - self._reported_at > 0.1:
+            self._reported_at = now
+            self.inbox.put(("progress", (text, fraction, eta)))
+
+    def _show_progress(self, text: str, fraction: float | None, eta: float | None) -> None:
+        self.cover_text.configure(text=text)
+        if fraction is None:  # Gesamtmenge noch unbekannt: Balken läuft hin und her
+            self.percent.configure(text="…")
+            self.eta.configure(text="Dateien werden gezählt")
+            if str(self.progress.cget("mode")) != "indeterminate":
+                self.progress.configure(mode="indeterminate")
+                self.progress.start(15)
+        else:
+            if str(self.progress.cget("mode")) != "determinate":
+                self.progress.stop()
+                self.progress.configure(mode="determinate")
+            self.progress.configure(value=fraction)
+            self.percent.configure(text=f"{int(fraction * 100)} %")
+            self.eta.configure(text=eta_text(eta))
 
     def _poll(self) -> None:
         try:
             while True:
                 kind, value = self.inbox.get_nowait()
-                if kind == "status":
-                    self.set_status(value)
+                if kind == "progress":
+                    self._show_progress(*value)
                 elif kind == "preview":
                     self._set_preview(*value)
                 else:
                     self.busy = False
                     self.can_undo = core.last_undoable() is not None
-                    self.cancel_button.pack_forget()
+                    self.progress.stop()
                     self.set_status("")
+                    self._show_view()
+                    self.update_buttons()
                     done, result = value
                     done(result)
-                    self.update_buttons()
         except queue.Empty:
             pass
         finally:
@@ -234,12 +394,12 @@ class App(tk.Tk):
         self.status.configure(text=text)
 
     def _show_error(self, text: str) -> None:
-        messagebox.showerror("Platzmacher", text, parent=self)
+        self.text_dialog("Das hat nicht geklappt", text)
 
     def on_close(self) -> None:
         if self.busy:
             self.cancel.set()
-            self.set_status("Wird beendet …")
+            self.cover_text.configure(text="Wird beendet …")
             self.after(100, self.on_close)
         else:
             self.destroy()
@@ -256,11 +416,12 @@ class App(tk.Tk):
             self.start_scan(self.result.root)
 
     def start_scan(self, folder: str) -> None:
-        self.run(lambda: core.scan(folder, self.report, self.cancel.is_set, self.protected), self._scanned)
+        self.run("ANALYSE LÄUFT", lambda: core.scan(folder, self.report, self.cancel.is_set, self.protected), self._scanned)
 
     def _scanned(self, result: ScanResult) -> None:
         self.result = result
-        self.folder_filter = None
+        self.folder_filter = self.category = None
+        self._show_view()
         self.refresh()
 
     # --- Anzeige --------------------------------------------------------------------
@@ -272,41 +433,55 @@ class App(tk.Tk):
     def groups(self) -> list[Group]:
         if not self.result:
             return []
-        images_only = self.type_filter.current() == 1
-        return [g for g in self.result.groups if not images_only or g.keep.is_image]
+        return [g for g in self.result.groups if self.category in (None, g.keep.category)]
+
+    def on_type(self, _event=None) -> None:
+        index = self.type_filter.current()
+        self.category = self.type_names[index]
+        self.type_filter.selection_clear()
+        self.refresh()
+
+    def folder_name(self) -> str:
+        return "Hauptordner" if self.folder_filter == self.result.root else os.path.basename(self.folder_filter)
 
     def in_filter(self, entry: FileEntry) -> bool:
-        return self.folder_filter is None or core.is_inside(entry.folder, self.folder_filter)
+        """Ein Ordner meint nur Dateien direkt darin, genau wie die Zahl in seiner Zeile."""
+        return self.folder_filter is None or entry.folder == self.folder_filter
 
     def visible_copies(self) -> list[tuple[Group, FileEntry]]:
         return [(g, f) for g in self.shown.values() for f in g.copies if self.in_filter(f)]
 
+    def _fill_types(self) -> None:
+        numbers: dict[str, int] = {}
+        for g in self.result.groups if self.result else ():
+            numbers[g.keep.category] = numbers.get(g.keep.category, 0) + len(g.copies)
+        if self.category not in numbers:
+            self.category = None
+        names = [n for n in (*core.CATEGORIES, core.OTHER) if n in numbers]
+        self.type_names = [None, *names]
+        self.type_filter.configure(values=[f"{ALL_TYPES} ({sum(numbers.values())})",
+                                           *(f"{n} ({numbers[n]})" for n in names)])
+        self.type_filter.current(self.type_names.index(self.category))
+
     def refresh(self) -> None:
+        self._fill_types()
+        if not self.result:
+            self._show_view()
+            self.update_buttons()
+            return
         self._fill_header()
         self._fill_folders()
         self._fill_groups()
 
     def _fill_header(self) -> None:
         result = self.result
-        if not result:
-            self.headline.configure(text="Wähle einen Ordner")
-            self.subline.configure(text="Die Suche verändert nichts. Gelöscht oder verschoben wird erst, "
-                                        "wenn du es bestätigst.")
-            return
         self.path_label.configure(text=result.root)
         groups = self.groups()
         copies = [f for g in groups for f in g.copies]
-        folders = {f.folder for f in copies}
-        in_root = result.root in folders
         if copies:
             text = "überflüssige Kopie" if len(copies) == 1 else "überflüssige Kopien"
-            places = []
-            if folders - {result.root}:
-                places.append(f"in {len(folders - {result.root})} von "
-                              f"{count(len(result.folders), 'Unterordner', 'Unterordnern')}")
-            if in_root:
-                places.append("im Hauptordner")
-            self.headline.configure(text=f"{len(copies)} {text} {' und '.join(places)}")
+            folders = len({f.folder for f in copies})
+            self.headline.configure(text=f"{len(copies)} {text} in {count(folders, 'Ordner', 'Ordnern')}")
         elif groups:
             self.headline.configure(text="Alle gefundenen Kopien sollen bleiben")
         else:
@@ -314,89 +489,137 @@ class App(tk.Tk):
         self.subline.configure(
             text=f"{count(len(groups), 'Gruppe', 'Gruppen')} · "
                  f"{human_size(sum(f.size for f in copies))} können frei werden · "
-                 f"{count(result.file_count, 'Datei', 'Dateien')} durchsucht")
+                 f"{count(result.file_count, 'Datei', 'Dateien')} in "
+                 f"{count(len(result.folders), 'Unterordner', 'Unterordnern')} durchsucht")
 
     def _fill_folders(self) -> None:
+        """Jede Zeile zählt nur Kopien direkt im Ordner, so ergeben alle Zeilen zusammen die Gesamtzahl."""
         tree = self.folder_tree
-        opened = {i for i in self._all_items(tree) if tree.item(i, "open")}
-        first_time = not tree.exists(self.result.root) if self.result else True
-        tree.delete(*tree.get_children())
-        if not self.result:
-            return
         root = self.result.root
-        totals: dict[str, int] = {}
+        first_time = not tree.exists(root)
+        opened = {i for i in self._all_items(tree) if tree.item(i, "open")}
+        tree.delete(*tree.get_children())
+        copies: dict[str, int] = {}
+        below: dict[str, int] = {}
+        keeps = set()
         for g in self.groups():
-            for f in g.copies:
+            removable = set(g.copies)
+            keeps |= {f.folder for f in g.files if f not in removable}
+            for f in removable:
                 folder = f.folder
-                while True:  # Ordner zählen ihre Unterordner mit
-                    totals[folder] = totals.get(folder, 0) + 1
-                    if folder == root:
-                        break
+                copies[folder] = copies.get(folder, 0) + 1
+                while folder != root:
                     folder = os.path.dirname(folder)
+                    below[folder] = below.get(folder, 0) + 1
 
         children: dict[str, list[str]] = {}
         for folder in self.result.folders:
             children.setdefault(os.path.dirname(folder), []).append(folder)
 
         def add(parent: str, folder: str, label: str) -> None:
-            n = totals.get(folder, 0)
-            tree.insert(parent, "end", iid=folder, text=label, tags=("copy" if n else "none",),
-                        values=(copies_text(n) if n else "keine",),
-                        open=folder == root if first_time else folder in opened)
+            tag = "copy" if copies.get(folder) else "keep" if folder in keeps and not below.get(folder) else "none"
+            tree.insert(parent, "end", iid=folder, text=" " + label, image=self.icons[tag], tags=(tag,),
+                        values=(copies.get(folder) or ("↓ darunter" if below.get(folder) else "–"),),
+                        open=bool(below.get(folder)) or folder == root if first_time else folder in opened)
 
-        add("", root, "Alle Ordner")
+        total = sum(copies.values())
+        tree.insert("", "end", iid=EVERYTHING, text=" ALLE KOPIEN", values=(total,), tags=("total",))
+        add("", root, f"Hauptordner ({os.path.basename(root) or root})")
         pending = [root]
         while pending:
             parent = pending.pop()
-            for child in sorted(children.get(parent, ()), key=lambda c: -totals.get(c, 0)):
+            for child in sorted(children.get(parent, ()), key=lambda c: -copies.get(c, 0) - below.get(c, 0)):
                 add(parent, child, os.path.basename(child))
                 pending.append(child)
-        chosen = self.folder_filter or root
+        numbers = [copies[i] for i in self._all_items(tree) if i in copies]
+        if 1 < len(numbers) <= 6:
+            self.sum_label.configure(text=f"{' + '.join(map(str, numbers))} = {total}")
+        else:
+            self.sum_label.configure(text=f"Alle Zeilen zusammen = {total}")
+        chosen = self.folder_filter or EVERYTHING
         tree.selection_set(chosen)
         tree.see(chosen)
 
     @staticmethod
     def _all_items(tree):
-        pending = list(tree.get_children())
+        """Alle Zeilen von oben nach unten."""
+        pending = list(reversed(tree.get_children()))
         while pending:
             item = pending.pop()
             yield item
-            pending.extend(tree.get_children(item))
+            pending.extend(reversed(tree.get_children(item)))
 
     def on_folder(self, _event) -> None:
         selected = self.folder_tree.selection()
         if not selected:
             return
-        chosen = None if selected[0] == self.result.root else selected[0]
+        chosen = None if selected[0] == EVERYTHING else selected[0]
         if chosen != self.folder_filter:
             self.folder_filter = chosen
             self._fill_groups()
 
     def _fill_groups(self) -> None:
         tree = self.group_tree
-        previous = self.current_group()
+        group_before, file_before = self.current_group(), self.current_file()
         tree.delete(*tree.get_children())
-        self.shown = {}
+        self.shown, self.locations = {}, {}
+        chosen = None
+        copies = keeps = 0
         for g in self.groups():
             if not any(self.in_filter(f) for f in g.files):
                 continue
-            where = ", ".join(dict.fromkeys(self.where(f.folder) for f in g.files))
-            item = tree.insert("", "end", values=(g.keep.name, f"{len(g.files)}×: {where}", human_size(g.size)))
-            self.shown[item] = g
-        items = list(self.shown)
-        chosen = next((i for i in items if self.shown[i] is previous), items[0] if items else None)
+            parent = tree.insert("", "end", text=g.keep.name, open=True, tags=("group",),
+                                 values=(f"{len(g.files)}-mal vorhanden", human_size(g.size)))
+            self.shown[parent] = g
+            if g is group_before or chosen is None:
+                chosen = parent
+            removable = set(g.copies)
+            for f in sorted(g.files, key=lambda f: (f is not g.keep, f in removable)):
+                copy = f in removable
+                here = self.in_filter(f)
+                copies += copy and here
+                keeps += here and not copy
+                item = tree.insert(parent, "end", tags=("copy" if copy else "keep",),
+                                   text=f"{'✖ KOPIE ' if copy else '✔ BLEIBT'} {f.name}")
+                self.locations[item] = f
+                if f is file_before:
+                    chosen = item
+        self._fill_paths()
+        if not self.folder_filter:
+            text = "✖ KOPIE kann weg, ✔ BLEIBT wird nie angefasst."
+        else:
+            text = f"Direkt in „{self.folder_name()}“: {copies_text(copies)}, {keeps} bleiben."
+            if keeps and not copies:
+                text += " Die Kopien dazu liegen in anderen Ordnern."
+            if not keeps and not copies:
+                text = f"Direkt in „{self.folder_name()}“ liegt nichts Doppeltes."
+        self.scope_label.configure(text=text)
         if chosen:
             tree.selection_set(chosen)
             tree.see(chosen)
         self.show_group()
 
-    def current_group(self) -> Group | None:
+    def _on_resize(self, _event) -> None:
+        if self._resize_job:
+            self.after_cancel(self._resize_job)
+        self._resize_job = self.after(150, self._fill_paths)
+
+    def _fill_paths(self) -> None:
+        """Kürzt die Fundorte passend zur Spaltenbreite."""
+        chars = self.group_tree.column("where", "width") // self.char - 2
+        for item, f in self.locations.items():
+            self.group_tree.set(item, "where", shorten_path(self.where(f.folder), chars))
+
+    def _selected(self) -> str:
         selected = self.group_tree.selection()
-        return self.shown.get(selected[0]) if selected else None
+        return selected[0] if selected else ""
+
+    def current_group(self) -> Group | None:
+        item = self._selected()
+        return self.shown.get(item) or (self.shown.get(self.group_tree.parent(item)) if item else None)
 
     def current_file(self) -> FileEntry | None:
-        selected = self.file_tree.selection()
-        return self.locations.get(selected[0]) if selected else None
+        return self.locations.get(self._selected())
 
     def group_copies(self) -> list[tuple[Group, FileEntry]]:
         g = self.current_group()
@@ -404,35 +627,23 @@ class App(tk.Tk):
 
     def show_group(self) -> None:
         g = self.current_group()
-        previous = self.current_file()
-        self.file_tree.delete(*self.file_tree.get_children())
-        self.locations = {}
-        self._load_preview(g)
-        if not g:
-            self.group_title.configure(text="")
-            self.group_where.configure(text="")
-            self.target_label.configure(text="")
-            self.update_buttons()
-            return
-        folders = list(dict.fromkeys(self.where(f.folder) for f in g.files))
-        shown = folders if len(folders) <= 4 else folders[:3] + [f"{len(folders) - 3} weiteren"]
-        joined = shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " und " + shown[-1]
-        self.group_title.configure(text=g.keep.name)
-        self.group_where.configure(text=f"liegt {len(g.files)}-mal, in {joined}")
-        for f in g.files:
-            state, tag = (("bleibt", "keep") if f is g.keep else
-                          ("bleibt auch", "keep") if f in g.also_keep else ("Kopie", "copy"))
-            item = self.file_tree.insert("", "end", values=(state, f"{self.where(f.folder)} \\ {f.name}"), tags=(tag,))
-            self.locations[item] = f
-            if f is previous:
-                self.file_tree.selection_set(item)
-        copies = g.copies
-        if copies:
-            more = f" (und {len(copies) - 1} weitere)" if len(copies) > 1 else ""
-            self.target_label.configure(
-                text=f"Ziel beim Verschieben: {self.where(copies[0].folder)} \\ {DUPLICATES_DIR} \\ {copies[0].name}{more}")
-        else:
-            self.target_label.configure(text="Alle Dateien dieser Gruppe bleiben.")
+        shown = self.current_file() or (g.keep if g else None)
+        self._load_preview(shown)
+        self.group_title.configure(text=shown.name if shown else "")
+        self.group_where.configure(text=f"{windows.type_name(shown.path)} · {human_size(shown.size)}" if shown else "")
+        self.details.configure(state="normal")
+        self.details.delete("1.0", "end")
+        if g:
+            removable = set(g.copies)
+            files = sorted(g.files, key=lambda f: (f is not g.keep, f in removable))
+            for f in files[:MAX_DETAILS]:
+                tag = "copy" if f in removable else "keep"
+                self.details.insert("end", "✖ KOPIE, kann weg\n" if tag == "copy" else "✔ BLEIBT\n", tag)
+                self.details.insert("end", f"{self.where(f.folder)}\n{f.name}\n", tag + "_path")
+                self.details.insert("end", "\n", "gap")
+            if len(files) > MAX_DETAILS:
+                self.details.insert("end", f"und {len(files) - MAX_DETAILS} weitere, siehe Liste")
+        self.details.configure(state="disabled")
         self.update_buttons()
 
     def update_buttons(self) -> None:
@@ -441,17 +652,22 @@ class App(tk.Tk):
 
         group, chosen = self.current_group(), self.current_file()
         visible = self.visible_copies() if self.result else []
-        scope = "in diesem Ordner" if self.folder_filter else "insgesamt"
+        what = f"{copies_text(len(visible))} aus „{self.folder_name()}“" if self.folder_filter else (
+            f"Alle {copies_text(len(visible))}")
         size = human_size(sum(f.size for _, f in visible))
-        self.bulk_move.configure(text=f"{copies_text(len(visible))} {scope} verschieben")
-        self.bulk_trash.configure(text=f"{copies_text(len(visible))} {scope} in den Papierkorb ({size})")
+        self.bulk_move.configure(text=f"{what} verschieben")
+        self.bulk_trash.configure(text=f"{what} in den Papierkorb ({size})")
         enable(self.bulk_move, visible)
         enable(self.bulk_trash, visible)
+        n = len(group.copies) if group else 0
+        self.group_move.configure(text=f"{copies_text(n)} nach „{DUPLICATES_DIR}“")
+        self.group_trash.configure(text=f"{copies_text(n)} in den Papierkorb")
+        self.choice_hint.configure(text="Ändern, was bleibt:" if chosen else "Zum Ändern eine Zeile anklicken")
         enable(self.group_move, group and group.copies)
         enable(self.group_trash, group and group.copies)
         enable(self.keep_button, group and chosen and chosen is not group.keep)
         enable(self.also_button, group and chosen and chosen is not group.keep)
-        self.also_button.configure(text="Doch als Kopie behandeln" if group and chosen in group.also_keep
+        self.also_button.configure(text="Doch Kopie" if group and chosen and chosen in group.also_keep
                                    else "Auch behalten")
         enable(self.explorer_button, chosen)
         enable(self.choose_button, True)
@@ -463,12 +679,12 @@ class App(tk.Tk):
 
     # --- Vorschau -------------------------------------------------------------------
 
-    def _load_preview(self, group: Group | None) -> None:
+    def _load_preview(self, entry: FileEntry | None) -> None:
         self.preview_token += 1
         self.preview_image = None
-        self.preview.configure(image="", text="Vorschau lädt …" if group else "")
-        if group:
-            self.preview_jobs.put((self.preview_token, group.keep.path))
+        self.preview.configure(image="", text="Vorschau lädt …" if entry else "")
+        if entry:
+            self.preview_jobs.put((self.preview_token, entry.path))
 
     def _preview_worker(self) -> None:
         while True:
@@ -507,15 +723,60 @@ class App(tk.Tk):
         self.text_dialog("Hinweise zur Suche", "Das habe ich ausgelassen oder konnte ich nicht lesen:",
                          "\n".join(self.result.notes))
 
+    def show_settings(self) -> None:
+        """Designs als Kacheln. Ein Klick wechselt sofort, das Fenster bleibt zum Ausprobieren offen."""
+        dialog = tk.Toplevel(self)
+        dialog.title("Einstellungen")
+        dialog.transient(self)
+        dialog.resizable(False, False)
+        dialog.bind("<Escape>", lambda e: dialog.destroy())
+        pad = int(12 * self.px)
+
+        def fill():
+            for child in dialog.winfo_children():
+                child.destroy()
+            dialog.configure(bg=theme.BG)
+            ttk.Label(dialog, text="DESIGN", style="Title.TLabel").pack(anchor="w", padx=pad, pady=(pad, 0))
+            ttk.Label(dialog, text="Klick wechselt sofort und wird gespeichert.", style="Dim.TLabel").pack(
+                anchor="w", padx=pad)
+            grid = ttk.Frame(dialog)
+            grid.pack(padx=pad // 2, pady=pad // 2)
+            for i, (name, d) in enumerate(theme.DESIGNS.items()):
+                active = name == theme.NAME
+                tile = tk.Frame(grid, bg=d["BG"], cursor="hand2", highlightthickness=int(3 * self.px),
+                                highlightbackground=theme.ACCENT if active else theme.LINE)
+                tile.grid(row=i // 5, column=i % 5, padx=pad // 2, pady=pad // 2)
+                mono = (theme.MONO, 11, "bold")
+                tk.Label(tile, text=("● " if active else "") + name, bg=d["BG"], fg=d["ACCENT"], font=mono,
+                         width=16, anchor="w").pack(fill="x", padx=pad // 2, pady=pad // 2)
+                tk.Label(tile, text="✔ BLEIBT", bg=d["KEEP_BG"], fg=d["KEEP"], font=mono, anchor="w").pack(fill="x")
+                tk.Label(tile, text="✖ KOPIE", bg=d["COPY_BG"], fg=d["COPY"], font=mono, anchor="w").pack(fill="x")
+                for widget in (tile, *tile.winfo_children()):
+                    widget.bind("<Button-1>", lambda e, n=name: choose(n))
+            ttk.Button(dialog, text="Schließen", command=dialog.destroy).pack(anchor="e", padx=pad, pady=(0, pad))
+            dialog.update_idletasks()
+            windows.set_title_bar(int(dialog.wm_frame(), 16), theme.is_dark())
+
+        def choose(name):
+            self.set_design(name)
+            dialog.after_idle(fill)
+
+        fill()
+        dialog.geometry(f"+{self.winfo_rootx() + 60}+{self.winfo_rooty() + 60}")
+        dialog.grab_set()
+
     # --- Aktionen -------------------------------------------------------------------
 
-    def text_dialog(self, title: str, intro: str, text: str, action: str | None = None) -> bool:
+    def text_dialog(self, title: str, intro: str, text: str = "", action: str | None = None,
+                    style: str = "Move.TButton") -> bool:
         """Fenster mit Liste. Mit action: Ja/Nein-Frage, bei der Abbrechen voreingestellt ist."""
         dialog = tk.Toplevel(self)
         dialog.title(title)
+        dialog.configure(bg=theme.BG)
         dialog.transient(self)
         pad = int(12 * self.px)
         answer = []
+        ttk.Label(dialog, text=title, style="Title.TLabel").pack(anchor="w", padx=pad, pady=(pad, 0))
         ttk.Label(dialog, text=intro, wraplength=int(660 * self.px), justify="left").pack(
             anchor="w", padx=pad, pady=pad)
         buttons = ttk.Frame(dialog)
@@ -523,22 +784,29 @@ class App(tk.Tk):
         close = ttk.Button(buttons, text="Abbrechen" if action else "Schließen", command=dialog.destroy)
         close.pack(side="right")
         if action:
-            ttk.Button(buttons, text=action, command=lambda: (answer.append(True), dialog.destroy())).pack(
+            ttk.Button(buttons, text=action, style=style, command=lambda: (answer.append(True), dialog.destroy())).pack(
                 side="right", padx=pad // 2)
-        frame = ttk.Frame(dialog)
-        frame.pack(fill="both", expand=True, padx=pad)
-        box = tk.Text(frame, wrap="none", height=16, width=90, font="TkDefaultFont", relief="flat")
-        bar = ttk.Scrollbar(frame, command=box.yview)
-        side = ttk.Scrollbar(frame, orient="horizontal", command=box.xview)
-        box.configure(yscrollcommand=bar.set, xscrollcommand=side.set)
-        bar.pack(side="right", fill="y")
-        side.pack(side="bottom", fill="x")
-        box.pack(fill="both", expand=True)
-        box.insert("1.0", text)
-        box.configure(state="disabled")
+        if text:
+            frame = ttk.Frame(dialog)
+            frame.pack(fill="both", expand=True, padx=pad)
+            box = tk.Text(frame, wrap="none", height=16, width=90, font=(theme.MONO, 11), relief="flat",
+                          bg=theme.PANEL, fg=theme.TEXT, highlightthickness=0, padx=pad // 2, pady=pad // 2)
+            box.tag_configure("copy", foreground=theme.COPY)
+            box.tag_configure("keep", foreground=theme.KEEP)
+            bar = ttk.Scrollbar(frame, command=box.yview)
+            side = ttk.Scrollbar(frame, orient="horizontal", command=box.xview)
+            box.configure(yscrollcommand=bar.set, xscrollcommand=side.set)
+            bar.pack(side="right", fill="y")
+            side.pack(side="bottom", fill="x")
+            box.pack(fill="both", expand=True)
+            for line in text.split("\n"):
+                box.insert("end", line + "\n", "copy" if line.startswith("✖") else "keep" if "✔" in line else "")
+            box.configure(state="disabled")
         dialog.bind("<Escape>", lambda e: dialog.destroy())
         close.focus_set()
         dialog.geometry(f"+{self.winfo_rootx() + 60}+{self.winfo_rooty() + 60}")
+        dialog.update_idletasks()
+        windows.set_title_bar(int(dialog.wm_frame(), 16), theme.is_dark())
         dialog.grab_set()
         self.wait_window(dialog)
         return bool(answer)
@@ -550,10 +818,10 @@ class App(tk.Tk):
         plan = [(g, f, g.keep) for g, f in items]
         lines = []
         for _, f, keep in plan:
-            place = f"{self.where(f.folder)} \\ {f.name}"
+            place = f"✖ {self.where(f.folder)} \\ {f.name}"
             if kind == MOVE:
                 place += f"  →  {self.where(f.folder)} \\ {DUPLICATES_DIR}"
-            lines.append(f"{place}\n        es bleibt: {self.where(keep.folder)} \\ {keep.name}")
+            lines.append(f"{place}\n        ✔ es bleibt: {self.where(keep.folder)} \\ {keep.name}")
         n, size = copies_text(len(plan)), human_size(sum(f.size for _, f, _ in plan))
         if kind == MOVE:
             title, action = "Kopien verschieben?", f"{n} verschieben"
@@ -563,25 +831,42 @@ class App(tk.Tk):
             title, action = "Kopien in den Papierkorb?", f"{n} in den Papierkorb"
             intro = (f"{n} ({size}) in den Papierkorb legen. Platz wird erst frei, wenn du ihn leerst. "
                      "Bis dahin kannst du die Dateien dort wiederherstellen.")
-        if not self.text_dialog(title, intro, "\n".join(lines), action):
+        if not self.text_dialog(title, intro, "\n".join(lines), action,
+                                "Move.TButton" if kind == MOVE else "Trash.TButton"):
             return
         hwnd = int(self.wm_frame(), 16)
-        self.run(lambda: self._execute(kind, plan, hwnd), lambda outcome: self._acted(kind, *outcome))
+        self.run("KOPIEN WERDEN " + ("VERSCHOBEN" if kind == MOVE else "GELÖSCHT"),
+                 lambda: self._execute(kind, plan, hwnd), lambda outcome: self._acted(kind, *outcome))
 
     def _execute(self, kind: str, plan, hwnd: int):
         finished, problems, warning = [], [], None
         worker = core.MoveBatch().move if kind == MOVE else None
         recycler = windows.Recycler(hwnd) if kind == TRASH else None
+        meter = core.Meter(self.report, sum(core.Meter.cost(f.size) for _, f, _ in plan))
+        reached = 0
         for i, (group, entry, keep) in enumerate(plan, 1):
-            if self.cancel.is_set():
+            text = f"Kopie {i} von {len(plan)}"
+            meter.advance_to(reached, text)
+            read = 0
+
+            def tick(n):
+                nonlocal read
+                if self.cancel.is_set():
+                    raise core.Cancelled
+                read += n
+                meter.advance_to(reached + read, text)
+
+            try:
+                if self.cancel.is_set():
+                    raise core.Cancelled
+                (worker or recycler.recycle)(entry, keep, tick)
+                finished.append((group, entry))
+            except core.Cancelled:
                 problems.append("Abgebrochen. Die übrigen Kopien sind unverändert.")
                 break
-            self.report(f"{'Verschiebe' if kind == MOVE else 'Lege in den Papierkorb'} … {i} von {len(plan)}")
-            try:
-                worker(entry, keep) if worker else recycler.recycle(entry, keep)
-                finished.append((group, entry))
             except (core.UnsafeAction, OSError) as exc:
                 problems.append(f"{entry.path}\n        nicht angefasst: {getattr(exc, 'strerror', None) or exc}")
+            reached += core.Meter.cost(entry.size)
         if recycler:
             warning = recycler.warning
         return finished, problems, warning
@@ -594,7 +879,7 @@ class App(tk.Tk):
         verb = "verschoben" if kind == MOVE else "in den Papierkorb gelegt"
         self.set_status(f"{copies_text(len(finished))} {verb}")
         if warning:
-            messagebox.showwarning("Platzmacher", warning, parent=self)
+            self.text_dialog("Achtung", warning)
         if problems:
             self.text_dialog("Nicht alles erledigt", f"{copies_text(len(finished))} {verb}. Der Rest:",
                              "\n".join(problems))
@@ -604,9 +889,9 @@ class App(tk.Tk):
         if not found or self.busy:
             return
         journal, n = found
-        if not messagebox.askyesno("Rückgängig machen?",
-                                   f"{count(n, 'Datei', 'Dateien')} vom letzten Verschieben an den alten Platz zurücklegen?",
-                                   parent=self):
+        if not self.text_dialog("Rückgängig machen?",
+                                f"{count(n, 'Datei', 'Dateien')} vom letzten Verschieben an den alten Platz zurücklegen?",
+                                action="Zurücklegen"):
             return
 
         def done(outcome):
@@ -615,7 +900,7 @@ class App(tk.Tk):
                 self.text_dialog("Hinweise", f"{count(restored, 'Datei', 'Dateien')} zurückgelegt.", "\n".join(notes))
             self.rescan()
 
-        self.run(lambda: core.undo(journal, self.report), done)
+        self.run("DATEIEN WERDEN ZURÜCKGELEGT", lambda: core.undo(journal, self.report), done)
 
 
 def main() -> None:

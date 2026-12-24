@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import re
 import stat
 import time
@@ -23,11 +24,17 @@ DUPLICATES_DIR = "duplicates"
 CHUNK = 1024 * 1024
 SAMPLE = 64 * 1024
 
-IMAGE_EXTENSIONS = {
-    ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".gif", ".bmp", ".tif", ".tiff",
-    ".webp", ".heic", ".heif", ".avif", ".ico", ".dng", ".cr2", ".cr3", ".nef",
-    ".arw", ".orf", ".rw2", ".raf",
+OTHER = "Andere"
+# Nur für Anzeige und Filter. Gesucht wird immer in allen Dateien, egal welche Endung.
+CATEGORIES = {
+    "Bilder": ".jpg .jpeg .jpe .jfif .png .gif .bmp .tif .tiff .webp .heic .heif .avif .ico .svg .psd "
+              ".dng .cr2 .cr3 .nef .arw .orf .rw2 .raf",
+    "Videos": ".mp4 .m4v .mov .avi .mkv .wmv .webm .mpg .mpeg .3gp .flv .mts .m2ts .vob",
+    "Audio": ".mp3 .wav .flac .m4a .aac .ogg .opus .wma .aiff .amr .mid",
+    "Dokumente": ".pdf .doc .docx .odt .rtf .txt .md .xls .xlsx .ods .csv .ppt .pptx .odp .epub",
+    "Archive": ".zip .rar .7z .tar .gz .bz2 .xz .iso",
 }
+_CATEGORY_OF = {ext: name for name, exts in CATEGORIES.items() for ext in exts.split()}
 
 # In diesen Ordnern gehören gleiche Dateien zur Funktion von Programmen.
 SKIP_NAMES = {
@@ -86,8 +93,8 @@ class FileEntry:
         return os.path.basename(self.path)
 
     @property
-    def is_image(self) -> bool:
-        return os.path.splitext(self.path)[1].lower() in IMAGE_EXTENSIONS
+    def category(self) -> str:
+        return _CATEGORY_OF.get(os.path.splitext(self.path)[1].lower(), OTHER)
 
 
 @dataclass(eq=False)
@@ -145,6 +152,33 @@ def suggest_keep(files: list[FileEntry]) -> FileEntry:
     return min(files, key=rank)
 
 
+class Meter:
+    """Misst Fortschritt und schätzt die Restzeit aus dem bisherigen Tempo.
+
+    report(text, anteil, restsekunden); anteil und restsekunden sind None, solange unbekannt.
+    """
+
+    FILE_COST = 512 * 1024  # Öffnen und Prüfen einer Datei kostet auch ohne Inhalt Zeit
+
+    def __init__(self, report, total: int, clock=time.monotonic) -> None:
+        self.report = report or (lambda *args: None)
+        self.total = max(1, total)
+        self.done = 0
+        self.clock = clock
+        self.start = clock()
+
+    @classmethod
+    def cost(cls, size: int) -> int:
+        return cls.FILE_COST + size
+
+    def advance_to(self, done: int, text: str) -> None:
+        self.done = min(self.total, max(self.done, done))
+        fraction = self.done / self.total
+        elapsed = self.clock() - self.start
+        known = elapsed >= 1 and fraction >= 0.01
+        self.report(text, fraction, elapsed * (1 - fraction) / fraction if known else None)
+
+
 def _quick_key(path: str, size: int) -> bytes:
     with open(long_path(path), "rb") as fh:
         head = fh.read(SAMPLE)
@@ -157,13 +191,13 @@ def _full_hash(path: str, tick) -> bytes:
     with open(long_path(path), "rb") as fh:
         while chunk := fh.read(CHUNK):
             sha.update(chunk)
-            tick()
+            tick(len(chunk))
     return sha.digest()
 
 
 def scan(root: str, progress=None, cancelled=None, protected=None) -> ScanResult:
     """Durchsucht root samt Unterordnern. Verändert nichts."""
-    progress = progress or (lambda text: None)
+    progress = progress or (lambda *args: None)
     protected = protected_folders() if protected is None else protected
     root = os.path.abspath(root)
     if not os.path.isdir(long_path(root)):
@@ -223,18 +257,22 @@ def scan(root: str, progress=None, cancelled=None, protected=None) -> ScanResult
                 empty += 1
             else:
                 by_size[info.st_size].append(FileEntry(path, info.st_size, info.st_mtime_ns))
-        progress(f"Suche Dateien … {result.file_count} gefunden")
+        progress(f"{result.file_count} Dateien gefunden", None, None)
 
     candidates = {s: files for s, files in by_size.items() if len(files) > 1}
     total = sum(len(files) for files in candidates.values())
-    done = 0
-    for size, files in candidates.items():
+    meter = Meter(progress, sum(Meter.cost(size) * len(files) for size, files in candidates.items()))
+    done = finished = 0
+    # Gemischte Reihenfolge: sonst kämen etwa alle großen Videos am Schluss und die Restzeit wäre falsch.
+    order = list(candidates.items())
+    random.Random(0).shuffle(order)
+    for size, files in order:
         seen_ids = set()
         by_quick = defaultdict(list)
-        for f in files:
+        for i, f in enumerate(files):
             tick()
             done += 1
-            progress(f"Vergleiche Inhalte … {done} von {total}")
+            meter.advance_to(finished + Meter.FILE_COST * i, f"Datei {done} von {total}")
             try:
                 info = os.stat(long_path(f.path))
                 file_id = (info.st_dev, info.st_ino)
@@ -245,13 +283,23 @@ def scan(root: str, progress=None, cancelled=None, protected=None) -> ScanResult
                 by_quick[_quick_key(f.path, size)].append(f)
             except OSError as exc:
                 result.notes.append(f"Nicht lesbar: {f.path} ({exc.strerror})")
+        # Was sich schon in der Stichprobe unterscheidet, muss nicht ganz gelesen werden.
+        to_read = sum(len(same) for same in by_quick.values() if len(same) > 1)
+        position = finished + Meter.cost(size) * len(files) - size * to_read
+
+        def read(n):
+            nonlocal position
+            tick()
+            position += n
+            meter.advance_to(position, f"Datei {done} von {total}")
+
         for same_sample in by_quick.values():
             if len(same_sample) < 2:
                 continue
             by_hash = defaultdict(list)
             for f in same_sample:
                 try:
-                    digest = _full_hash(f.path, tick)
+                    digest = _full_hash(f.path, read)
                     info = os.stat(long_path(f.path))
                 except OSError as exc:
                     result.notes.append(f"Nicht lesbar: {f.path} ({exc.strerror})")
@@ -264,6 +312,8 @@ def scan(root: str, progress=None, cancelled=None, protected=None) -> ScanResult
                 if len(same) > 1:
                     same.sort(key=lambda f: natural_key(f.path))
                     result.groups.append(Group(same, suggest_keep(same)))
+        finished += Meter.cost(size) * len(files)
+        meter.advance_to(finished, f"Datei {done} von {total}")
 
     for count, text in (
         (online, "Dateien liegen nur in der Cloud und wurden nicht verglichen"),
@@ -285,7 +335,7 @@ def natural_key(text: str):
 
 # --- Prüfung direkt vor jeder Aktion -------------------------------------------------
 
-def verify_copy(copy: FileEntry, keep: FileEntry) -> None:
+def verify_copy(copy: FileEntry, keep: FileEntry, tick=None) -> None:
     """Stellt sicher, dass `keep` existiert und `copy` wirklich dasselbe enthält."""
     a, b = long_path(copy.path), long_path(keep.path)
     try:
@@ -301,6 +351,8 @@ def verify_copy(copy: FileEntry, keep: FileEntry) -> None:
                     raise UnsafeAction("Inhalt hat sich seit der Suche geändert")
                 if not ca:
                     return
+                if tick:
+                    tick(len(ca))  # darf mit Cancelled abbrechen, noch ist nichts passiert
     except FileNotFoundError as exc:
         raise UnsafeAction("Eine der beiden Dateien ist nicht mehr da") from exc
     except OSError as exc:
@@ -314,6 +366,22 @@ def data_dir() -> str:
         os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Platzmacher")
     os.makedirs(base, exist_ok=True)
     return base
+
+
+def load_settings() -> dict:
+    try:
+        with open(os.path.join(data_dir(), "settings.json"), encoding="utf-8") as fh:
+            settings = json.load(fh)
+        return settings if isinstance(settings, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(settings: dict) -> None:
+    path = os.path.join(data_dir(), "settings.json")
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(settings, fh, ensure_ascii=False)
+    os.replace(path + ".tmp", path)
 
 
 def _free_names(folder: str, name: str):
@@ -342,8 +410,8 @@ class MoveBatch:
     def _log(self, record: dict) -> None:
         _append(self.path, record)
 
-    def move(self, copy: FileEntry, keep: FileEntry) -> str:
-        verify_copy(copy, keep)
+    def move(self, copy: FileEntry, keep: FileEntry, tick=None) -> str:
+        verify_copy(copy, keep, tick)
         folder = os.path.join(copy.folder, DUPLICATES_DIR)
         real = long_path(folder)
         created = False
@@ -433,9 +501,9 @@ def undo(journal: str, progress=None) -> tuple[int, list[str]]:
     """Legt verschobene Dateien zurück. Gibt (Anzahl, Hinweise) zurück."""
     moves = _open_moves(journal)
     restored, notes = 0, []
+    meter = Meter(progress, len(moves))
     for i, move in enumerate(reversed(moves), 1):
-        if progress:
-            progress(f"Lege zurück … {i} von {len(moves)}")
+        meter.advance_to(i - 1, f"Datei {i} von {len(moves)}")
         src, dst = move["src"], move["dst"]
         if not os.path.lexists(long_path(dst)):
             notes.append(f"Nicht mehr da: {dst}")
